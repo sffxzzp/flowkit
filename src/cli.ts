@@ -1,11 +1,13 @@
-import { existsSync, readFileSync } from "node:fs";
+import { copyFileSync, existsSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { Cron } from "croner";
 import type { Event, Workflow } from "./sdk/types.ts";
-import { dispatch, newEventId } from "./runtime/dispatch.ts";
+import { dispatch, newEventId, setGlobalRunLimit } from "./runtime/dispatch.ts";
 import {
   DEFAULT_ENV,
   ENVIRONMENTS,
+  envStorePath,
   isEnvName,
   loadEnvironmentWorkflows,
   migrateLegacyData,
@@ -13,11 +15,12 @@ import {
   type EnvName,
   type RuntimeEnv,
 } from "./runtime/environments.ts";
+import { startMaintenance } from "./runtime/maintenance.ts";
 import { createEmitter } from "./runtime/emit.ts";
 import { dataDir, workflowsDir } from "./runtime/paths.ts";
 import { deployWorkflow, PublishError, rollbackWorkflow } from "./runtime/publish.ts";
 import { recoverUnfinishedRuns } from "./runtime/recovery.ts";
-import { execute } from "./runtime/runner.ts";
+import { execute, type RunResult } from "./runtime/runner.ts";
 import { startScheduler, type SchedulerHandle } from "./runtime/scheduler.ts";
 import { readSteps, workflowSourceFor } from "./runtime/steps.ts";
 import { webhookPath } from "./runtime/webhooks.ts";
@@ -95,6 +98,22 @@ function emitterFor(env: RuntimeEnv): (name: string, payload: unknown) => string
   return createEmitter(env);
 }
 
+async function runManually(
+  env: RuntimeEnv,
+  workflow: Workflow,
+  payload: unknown
+): Promise<RunResult> {
+  const event: Event = {
+    id: newEventId("evt_manual"),
+    type: "manual",
+    at: new Date().toISOString(),
+    payload,
+    headers: {},
+    query: {},
+  };
+  return execute(env.store, workflow, event, { env: env.name, emit: emitterFor(env) });
+}
+
 async function commandList(): Promise<void> {
   migrateLegacyData();
   for (const name of ENVIRONMENTS) {
@@ -147,16 +166,7 @@ async function commandRun(args: string[]): Promise<void> {
     payload = JSON.parse(readFileSync(path, "utf8"));
   }
 
-  const event: Event = {
-    id: newEventId("evt_manual"),
-    type: "manual",
-    at: new Date().toISOString(),
-    payload,
-    headers: {},
-    query: {},
-  };
-
-  const result = await execute(env.store, workflow, event, { emit: emitterFor(env) });
+  const result = await runManually(env, workflow, payload);
   env.store.close();
 
   console.log(`\n${result.status.toUpperCase()} ${result.id} (${result.durationMs}ms)`);
@@ -173,7 +183,7 @@ async function commandLogs(args: string[]): Promise<void> {
   const limit = limitFlag === -1 ? 20 : Number(clean[limitFlag + 1] ?? 20);
 
   const env = await openRuntime(envArg(args));
-  const { runs } = { runs: env.store.searchRuns({ workflow, limit: Number.isFinite(limit) ? limit : 20 }) };
+  const runs = env.store.searchRuns({ workflow, limit: Number.isFinite(limit) ? limit : 20 });
   env.store.close();
 
   if (runs.length === 0) {
@@ -221,7 +231,9 @@ async function commandResume(args: string[]): Promise<void> {
       (message) => console.log(`[${name}] ${message}`),
       { env: name, emit: emitterFor(env) }
     );
-    console.log(`[${name}] resumed ${result.resumed.length}, failed ${result.failed.length}`);
+    console.log(
+      `[${name}] resumed ${result.resumed.length}, requeued ${result.requeued.length}, failed ${result.failed.length}`
+    );
     const outcomes = await Promise.allSettled(result.pending);
     for (const outcome of outcomes) {
       if (outcome.status === "fulfilled") {
@@ -235,19 +247,31 @@ async function commandResume(args: string[]): Promise<void> {
   }
 }
 
+function flagValue(args: string[], flag: string): string | undefined {
+  const index = args.indexOf(flag);
+  if (index === -1) return undefined;
+  return args[index + 1];
+}
+
 async function commandDeploy(args: string[]): Promise<void> {
-  const name = withoutEnvArgs(args)[0];
+  const name = withoutEnvArgs(args).find((arg) => !arg.startsWith("--"));
   if (!name) {
-    console.error("usage: deploy <workflow>");
+    console.error("usage: deploy <workflow> [--note text] [--json]");
     process.exitCode = 1;
     return;
   }
+  const note = flagValue(args, "--note");
+  const actor = process.env.FLOWKIT_ACTOR?.trim() || "local";
   migrateLegacyData();
   const dev = await openRuntime("development");
   const prod = await openRuntime("production");
   try {
-    const version = deployWorkflow({ development: dev, production: prod }, name);
-    console.log(`deployed ${name} to production as version ${version}`);
+    const version = deployWorkflow({ development: dev, production: prod }, name, { note, actor });
+    if (args.includes("--json")) {
+      console.log(JSON.stringify({ ok: true, workflow: name, version, actor, note: note ?? null }));
+    } else {
+      console.log(`deployed ${name} to production as version ${version}`);
+    }
   } catch (err) {
     console.error(err instanceof PublishError ? err.message : String(err));
     process.exitCode = 1;
@@ -382,7 +406,7 @@ async function commandSecrets(args: string[]): Promise<void> {
   const env = await openRuntime(envArg(args));
   try {
     if (action === "list") {
-      const secrets = env.store.listSecrets();
+      const secrets = env.store.listSecrets(env.name);
       if (secrets.length === 0) console.log("no secrets");
       for (const secret of secrets) console.log(`${secret.name}  (updated ${secret.updatedAt})`);
       return;
@@ -395,8 +419,8 @@ async function commandSecrets(args: string[]): Promise<void> {
         process.exitCode = 1;
         return;
       }
-      env.store.setSecret(name, value);
-      console.log(`set ${name}`);
+      env.store.setSecret(env.name, name, value);
+      console.log(`set ${name} in ${env.name}`);
       return;
     }
     if (action === "delete") {
@@ -406,8 +430,8 @@ async function commandSecrets(args: string[]): Promise<void> {
         process.exitCode = 1;
         return;
       }
-      env.store.deleteSecret(name);
-      console.log(`deleted ${name}`);
+      env.store.deleteSecret(env.name, name);
+      console.log(`deleted ${name} from ${env.name}`);
       return;
     }
     console.error(`unknown secrets action "${action}"`);
@@ -418,11 +442,114 @@ async function commandSecrets(args: string[]): Promise<void> {
 }
 
 async function commandBackup(args: string[]): Promise<void> {
+  migrateLegacyData();
   const env = await openRuntime(envArg(args));
   const target = withoutEnvArgs(args)[0] ?? join(dataDir(), `backup-${env.name}.db`);
   env.store.db.exec(`VACUUM INTO '${target.replace(/'/g, "''")}'`);
   env.store.close();
   console.log(`wrote ${target}`);
+}
+
+/** Validate a SQLite backup before replacing the live database. */
+function validateBackup(file: string): void {
+  if (!existsSync(file)) throw new Error(`backup not found: ${file}`);
+  const db = new DatabaseSync(file, { readOnly: true });
+  try {
+    const integrity = db.prepare("PRAGMA integrity_check").get() as { integrity_check?: string };
+    if (!integrity || integrity.integrity_check !== "ok") {
+      throw new Error(`integrity check failed: ${JSON.stringify(integrity)}`);
+    }
+    const rows = db
+      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
+      .all() as unknown as { name: string }[];
+    const tables = new Set(rows.map((row) => row.name));
+    for (const required of ["runs", "workflow_steps", "secrets", "settings"]) {
+      if (!tables.has(required)) throw new Error(`backup is missing table "${required}"`);
+    }
+  } finally {
+    db.close();
+  }
+}
+
+async function commandRestore(args: string[]): Promise<void> {
+  const file = withoutEnvArgs(args)[0];
+  if (!file) {
+    console.error("usage: restore <backup.db> [--env development|production]");
+    process.exitCode = 1;
+    return;
+  }
+  const name = envArg(args);
+  try {
+    validateBackup(file);
+    const target = envStorePath(name);
+    if (existsSync(target)) {
+      const safety = `${target}.bak-${Date.now()}`;
+      copyFileSync(target, safety);
+      console.log(`saved current ${name} database to ${safety}`);
+    }
+    for (const suffix of ["-wal", "-shm"]) {
+      if (existsSync(`${target}${suffix}`)) rmSync(`${target}${suffix}`, { force: true });
+    }
+    copyFileSync(file, target);
+    console.log(`restored ${file} → ${target} (${name}). Restart the server to load it.`);
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exitCode = 1;
+  }
+}
+
+async function commandTrigger(args: string[]): Promise<void> {
+  const name = withoutEnvArgs(args).find((arg) => !arg.startsWith("--"));
+  if (!name) {
+    console.error("usage: trigger <workflow> [--payload '<json>'] [--env name] [--url http://host:3000]");
+    process.exitCode = 1;
+    return;
+  }
+  const envName = envArg(args);
+  const rawPayload = flagValue(args, "--payload");
+  let payload: unknown = { manual: true };
+  if (rawPayload) {
+    try {
+      payload = JSON.parse(rawPayload);
+    } catch {
+      console.error("--payload must be valid JSON");
+      process.exitCode = 1;
+      return;
+    }
+  }
+
+  const remote = flagValue(args, "--url") ?? process.env.FLOWKIT_URL;
+  if (remote) {
+    const token = process.env.FLOWKIT_TOKEN?.trim();
+    const response = await fetch(
+      `${remote.replace(/\/$/, "")}/api/workflows/${encodeURIComponent(name)}/trigger?env=${envName}`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ payload }),
+      }
+    );
+    const text = await response.text();
+    console.log(text);
+    if (!response.ok) process.exitCode = 1;
+    return;
+  }
+
+  const env = await openRuntime(envName);
+  const workflow = env.workflows.find((candidate) => candidate.name === name);
+  if (!workflow) {
+    console.error(`unknown workflow "${name}" in ${env.name}`);
+    env.store.close();
+    process.exitCode = 1;
+    return;
+  }
+  const result = await runManually(env, workflow, payload);
+  env.store.close();
+  console.log(`${result.status.toUpperCase()} ${result.id} (${result.durationMs}ms)`);
+  if (result.status === "failed" || result.status === "timed_out") process.exitCode = 1;
 }
 
 async function commandDev(): Promise<void> {
@@ -432,6 +559,7 @@ async function commandDev(): Promise<void> {
 
   const port = Number(process.env.PORT ?? 3000);
   const host = process.env.HOST ?? "127.0.0.1";
+  setGlobalRunLimit(Number(process.env.FLOWKIT_MAX_ACTIVE_RUNS ?? 0));
 
   for (const name of ENVIRONMENTS) printWorkflows(envs[name]);
 
@@ -450,6 +578,8 @@ async function commandDev(): Promise<void> {
       else developmentScheduler?.reload(envs.development.workflows);
     },
   });
+
+  const maintenance = startMaintenance(envs);
 
   productionScheduler = startScheduler({
     env: "production",
@@ -482,12 +612,16 @@ async function commandDev(): Promise<void> {
     if (recovery.resumed.length > 0) {
       console.log(`[${name}] resumed ${recovery.resumed.length} interrupted run(s)`);
     }
+    if (recovery.requeued.length > 0) {
+      console.log(`[${name}] requeued ${recovery.requeued.length} waiting run(s)`);
+    }
   }
 
   const shutdown = (): void => {
     console.log("\nshutting down (unfinished runs will resume on next start)");
     productionScheduler?.stop();
     developmentScheduler?.stop();
+    maintenance.stop();
     void app.close().finally(() => {
       for (const name of ENVIRONMENTS) envs[name].store.close();
       process.exit(0);
@@ -509,18 +643,25 @@ usage:
   flowkit show <runId> [--env name]
   flowkit events [--workflow name] [--env name]
   flowkit replay <runId|eventId> [--env name]
-  flowkit deploy <workflow>        deploy development steps to production
+  flowkit deploy <workflow> [--note text] [--json]
   flowkit rollback <workflow> <version>
+  flowkit trigger <workflow> [--payload '<json>'] [--env name] [--url http://host:3000]
   flowkit export <workflow> [--env name]
   flowkit secrets [list|set NAME VALUE|delete NAME] [--env name]
   flowkit backup [path] [--env name]
+  flowkit restore <backup.db> [--env name]
 
 env:
-  PORT                 UI/API port (default 3000)
-  HOST                 bind address (default 127.0.0.1)
-  FLOWKIT_DATA_DIR     sqlite + state directory (default .data)
-  FLOWKIT_WORKFLOWS    workflow directory (default workflows)
-  FLOWKIT_ENV          default environment for CLI commands (development)
+  PORT                     UI/API port (default 3000)
+  HOST                     bind address (default 127.0.0.1)
+  FLOWKIT_DATA_DIR         sqlite + state directory (default .data)
+  FLOWKIT_WORKFLOWS        workflow directory (default workflows)
+  FLOWKIT_ENV              default environment for CLI commands (development)
+  FLOWKIT_TOKEN            require this token for the UI/API (unset = local open mode)
+  FLOWKIT_ACTOR            name recorded on deploys (default local)
+  FLOWKIT_MAX_ACTIVE_RUNS  global admission cap across workflows (0 = unlimited)
+  FLOWKIT_LOG_FORMAT       text or json (default text)
+  FLOWKIT_URL              default server URL for "trigger"
 `);
 }
 
@@ -555,6 +696,9 @@ async function main(): Promise<void> {
     case "deploy":
       await commandDeploy(rest);
       return;
+    case "trigger":
+      await commandTrigger(rest);
+      return;
     case "rollback":
       await commandRollback(rest);
       return;
@@ -566,6 +710,9 @@ async function main(): Promise<void> {
       return;
     case "backup":
       await commandBackup(rest);
+      return;
+    case "restore":
+      await commandRestore(rest);
       return;
     case undefined:
     case "help":

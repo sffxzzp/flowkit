@@ -1,4 +1,4 @@
-import { mkdirSync } from "node:fs";
+import { mkdirSync, statSync } from "node:fs";
 import { dirname } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type { Event, Trigger } from "../sdk/types.ts";
@@ -121,10 +121,22 @@ CREATE TABLE IF NOT EXISTS data_stores (
 );
 
 CREATE TABLE IF NOT EXISTS secrets (
-  name TEXT PRIMARY KEY,
+  env TEXT NOT NULL,
+  name TEXT NOT NULL,
   value TEXT NOT NULL,
-  updated_at TEXT NOT NULL
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (env, name)
 );
+
+CREATE TABLE IF NOT EXISTS idempotency_keys (
+  env TEXT NOT NULL,
+  workflow TEXT NOT NULL,
+  key TEXT NOT NULL,
+  run_id TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  PRIMARY KEY (env, workflow, key)
+);
+CREATE INDEX IF NOT EXISTS idempotency_by_created ON idempotency_keys (created_at DESC);
 
 CREATE TABLE IF NOT EXISTS settings (
   key TEXT PRIMARY KEY,
@@ -207,6 +219,10 @@ export interface WorkflowMeta {
   syncResponse: boolean | null;
   deployedVersion: number | null;
   updatedAt: string;
+  /** Deploy audit fields, stored with each version snapshot. */
+  note?: string | null;
+  actor?: string | null;
+  deployedAt?: string | null;
 }
 
 export interface StoredEvent {
@@ -228,6 +244,8 @@ export interface WorkflowVersionSummary {
   stepCount: number;
   description: string | null;
   deployed: boolean;
+  note: string | null;
+  actor: string | null;
 }
 
 export interface WorkflowVersion {
@@ -328,6 +346,29 @@ export class Store {
     if (!eventColumns.some((column) => column.name === "name")) {
       this.db.exec("ALTER TABLE events ADD COLUMN name TEXT");
     }
+
+    // Secrets used to be global. Copy the existing rows into both environments
+    // so nothing breaks, then keep future edits isolated per environment.
+    const secretColumns = this.db.prepare("PRAGMA table_info(secrets)").all() as unknown as {
+      name: string;
+    }[];
+    if (secretColumns.length > 0 && !secretColumns.some((column) => column.name === "env")) {
+      this.db.exec(`
+        ALTER TABLE secrets RENAME TO secrets_legacy;
+        CREATE TABLE secrets (
+          env TEXT NOT NULL,
+          name TEXT NOT NULL,
+          value TEXT NOT NULL,
+          updated_at TEXT NOT NULL,
+          PRIMARY KEY (env, name)
+        );
+        INSERT INTO secrets (env, name, value, updated_at)
+          SELECT 'development', name, value, updated_at FROM secrets_legacy;
+        INSERT INTO secrets (env, name, value, updated_at)
+          SELECT 'production', name, value, updated_at FROM secrets_legacy;
+        DROP TABLE secrets_legacy;
+      `);
+    }
   }
 
   close(): void {
@@ -336,18 +377,25 @@ export class Store {
 
   /* ------------------------------------------------------------------ runs */
 
+  /** `queued` runs wait for a queue slot and are requeued after a restart. */
   createRun(input: {
     id: string;
     workflow: string;
     trigger: string;
     startedAt: string;
     event: Event;
+    status?: "running" | "queued";
   }): void {
     this.db
-      .prepare(
-        "INSERT INTO runs (id, workflow, trigger, status, started_at, event) VALUES (?, ?, ?, 'running', ?, ?)"
-      )
-      .run(input.id, input.workflow, input.trigger, input.startedAt, toJson(input.event));
+      .prepare("INSERT INTO runs (id, workflow, trigger, status, started_at, event) VALUES (?, ?, ?, ?, ?, ?)")
+      .run(
+        input.id,
+        input.workflow,
+        input.trigger,
+        input.status ?? "running",
+        input.startedAt,
+        toJson(input.event)
+      );
   }
 
   touchRun(id: string): number {
@@ -518,6 +566,12 @@ export class Store {
       .all() as unknown as RunRecord[];
   }
 
+  listQueuedRuns(): RunRecord[] {
+    return this.db
+      .prepare("SELECT * FROM runs WHERE status = 'queued' ORDER BY started_at")
+      .all() as unknown as RunRecord[];
+  }
+
   completedSteps(runId: string): Map<string, unknown> {
     const rows = this.db
       .prepare("SELECT step, data FROM step_exports WHERE run_id = ? AND status = 'succeeded'")
@@ -530,18 +584,112 @@ export class Store {
     return result;
   }
 
-  stats(): { runs: number; failed: number; running: number; suspended: number; events: number } {
-    const row = this.db
-      .prepare(
-        `SELECT
-          (SELECT COUNT(*) FROM runs) AS runs,
-          (SELECT COUNT(*) FROM runs WHERE status = 'failed') AS failed,
-          (SELECT COUNT(*) FROM runs WHERE status = 'running') AS running,
-          (SELECT COUNT(*) FROM runs WHERE status = 'suspended') AS suspended,
-          (SELECT COUNT(*) FROM events) AS events`
-      )
-      .get() as unknown as { runs: number; failed: number; running: number; suspended: number; events: number };
-    return row;
+  stats(): {
+    runs: number;
+    failed: number;
+    running: number;
+    suspended: number;
+    queued: number;
+    succeeded: number;
+    cancelled: number;
+    timed_out: number;
+    events: number;
+  } {
+    const rows = this.db
+      .prepare("SELECT status, COUNT(*) AS count FROM runs GROUP BY status")
+      .all() as unknown as { status: string; count: number }[];
+    const counts: Record<string, number> = {};
+    for (const row of rows) counts[row.status] = row.count;
+    const events = this.db.prepare("SELECT COUNT(*) AS count FROM events").get() as unknown as {
+      count: number;
+    };
+    return {
+      runs: rows.reduce((total, row) => total + row.count, 0),
+      failed: counts.failed ?? 0,
+      running: counts.running ?? 0,
+      suspended: counts.suspended ?? 0,
+      queued: counts.queued ?? 0,
+      succeeded: counts.succeeded ?? 0,
+      cancelled: counts.cancelled ?? 0,
+      timed_out: counts.timed_out ?? 0,
+      events: events.count,
+    };
+  }
+
+  dbSizeBytes(): number {
+    try {
+      return statSync(this.file).size;
+    } catch {
+      return 0;
+    }
+  }
+
+  /**
+   * Delete finished runs beyond the retention window or per-workflow cap,
+   * together with their logs, step records and old events/versions. Running,
+   * suspended and queued runs are never pruned.
+   */
+  prune(options: {
+    retentionDays?: number;
+    maxRunsPerWorkflow?: number;
+    maxVersionsPerWorkflow?: number;
+    now?: Date;
+  } = {}): { runs: number; events: number; versions: number; idempotency: number } {
+    const now = options.now ?? new Date();
+    const days = Math.max(0, options.retentionDays ?? 30);
+    const maxRuns = Math.max(1, options.maxRunsPerWorkflow ?? 500);
+    const maxVersions = Math.max(1, options.maxVersionsPerWorkflow ?? 50);
+    const cutoff = new Date(now.getTime() - days * 24 * 60 * 60 * 1000).toISOString();
+
+    return this.transaction(() => {
+      const runs = Number(
+        this.db
+          .prepare(
+            `DELETE FROM runs WHERE id IN (
+               SELECT id FROM (
+                 SELECT id, started_at, ROW_NUMBER() OVER (PARTITION BY workflow ORDER BY started_at DESC) AS rn
+                 FROM runs WHERE status NOT IN ('running', 'suspended', 'queued')
+               ) WHERE rn > ? OR started_at < ?
+             )`
+          )
+          .run(maxRuns, cutoff).changes
+      );
+      if (runs > 0) {
+        this.db.exec(
+          "DELETE FROM run_logs WHERE run_id NOT IN (SELECT id FROM runs);" +
+            "DELETE FROM step_exports WHERE run_id NOT IN (SELECT id FROM runs);" +
+            "DELETE FROM step_meta WHERE run_id NOT IN (SELECT id FROM runs);" +
+            "DELETE FROM suspensions WHERE run_id NOT IN (SELECT id FROM runs);"
+        );
+      }
+
+      const events = Number(
+        this.db.prepare("DELETE FROM events WHERE created_at < ?").run(cutoff).changes
+      );
+
+      const versions = Number(
+        this.db
+          .prepare(
+            `DELETE FROM workflow_versions
+             WHERE rowid IN (
+               SELECT v.rowid FROM workflow_versions v
+               JOIN workflow_meta m ON m.workflow = v.workflow
+               WHERE v.version != COALESCE(m.deployed_version, -1)
+                 AND v.version NOT IN (
+                   SELECT v2.version FROM workflow_versions v2
+                   WHERE v2.workflow = v.workflow
+                   ORDER BY v2.version DESC LIMIT ?
+                 )
+             )`
+          )
+          .run(maxVersions).changes
+      );
+      const idempotency = Number(
+        this.db.prepare("DELETE FROM idempotency_keys WHERE created_at < ?").run(cutoff).changes
+      );
+      this.db.exec("PRAGMA incremental_vacuum;");
+      return { runs, events, versions, idempotency };
+    });
   }
 
   /* --------------------------------------------------------------- workflow steps */
@@ -915,6 +1063,8 @@ export class Store {
         stepCount: steps.length,
         description: meta?.description ?? null,
         deployed: row.version === deployed,
+        note: meta?.note ?? null,
+        actor: meta?.actor ?? null,
       };
     });
   }
@@ -1112,33 +1262,67 @@ export class Store {
 
   /* ----------------------------------------------------------------- secrets */
 
-  listSecrets(): { name: string; updatedAt: string }[] {
+  listSecrets(env: string): { name: string; updatedAt: string }[] {
     return this.db
-      .prepare("SELECT name, updated_at AS updatedAt FROM secrets ORDER BY name")
-      .all() as unknown as { name: string; updatedAt: string }[];
+      .prepare("SELECT name, updated_at AS updatedAt FROM secrets WHERE env = ? ORDER BY name")
+      .all(env) as unknown as { name: string; updatedAt: string }[];
   }
 
-  getSecrets(): Record<string, string> {
-    const rows = this.db.prepare("SELECT name, value FROM secrets").all() as unknown as {
-      name: string;
-      value: string;
-    }[];
+  getSecrets(env: string): Record<string, string> {
+    const rows = this.db
+      .prepare("SELECT name, value FROM secrets WHERE env = ?")
+      .all(env) as unknown as { name: string; value: string }[];
     const result: Record<string, string> = {};
     for (const row of rows) result[row.name] = row.value;
     return result;
   }
 
-  setSecret(name: string, value: string): void {
+  setSecret(env: string, name: string, value: string): void {
     this.db
       .prepare(
-        `INSERT INTO secrets (name, value, updated_at) VALUES (?, ?, ?)
-         ON CONFLICT(name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+        `INSERT INTO secrets (env, name, value, updated_at) VALUES (?, ?, ?, ?)
+         ON CONFLICT(env, name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
       )
-      .run(name, value, nowIso());
+      .run(env, name, value, nowIso());
   }
 
-  deleteSecret(name: string): void {
-    this.db.prepare("DELETE FROM secrets WHERE name = ?").run(name);
+  deleteSecret(env: string, name: string): void {
+    this.db.prepare("DELETE FROM secrets WHERE env = ? AND name = ?").run(env, name);
+  }
+
+  /** Copy secrets into another environment; existing values are kept unless overwritten. */
+  copySecrets(from: string, to: string, overwrite = false): number {
+    const rows = this.db
+      .prepare("SELECT name, value FROM secrets WHERE env = ?")
+      .all(from) as unknown as { name: string; value: string }[];
+    let copied = 0;
+    for (const row of rows) {
+      const exists = this.db
+        .prepare("SELECT name FROM secrets WHERE env = ? AND name = ?")
+        .get(to, row.name);
+      if (exists && !overwrite) continue;
+      this.setSecret(to, row.name, row.value);
+      copied += 1;
+    }
+    return copied;
+  }
+
+  /* ------------------------------------------------------------- idempotency */
+
+  getIdempotentRun(env: string, workflow: string, key: string): string | undefined {
+    const row = this.db
+      .prepare("SELECT run_id FROM idempotency_keys WHERE env = ? AND workflow = ? AND key = ?")
+      .get(env, workflow, key) as unknown as { run_id: string } | undefined;
+    return row?.run_id;
+  }
+
+  /** The first run for a key wins; a retry must never replace it. */
+  saveIdempotency(env: string, workflow: string, key: string, runId: string): void {
+    this.db
+      .prepare(
+        "INSERT OR IGNORE INTO idempotency_keys (env, workflow, key, run_id, created_at) VALUES (?, ?, ?, ?, ?)"
+      )
+      .run(env, workflow, key, runId, nowIso());
   }
 
   /* ---------------------------------------------------------------- settings */

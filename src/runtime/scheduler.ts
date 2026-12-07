@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { Cron } from "croner";
 import type { Event, PollTrigger, Workflow } from "../sdk/types.ts";
 import { dispatch, newEventId } from "./dispatch.ts";
+import { logStructured } from "./log.ts";
 import type { Store } from "./store.ts";
 
 export interface SchedulerOptions {
@@ -21,6 +22,21 @@ export interface SchedulerHandle {
 
 const POLL_STATE_NAMESPACE = "_sources";
 
+/** Future fire times for the builder's cron preview. Throws on bad input. */
+export function cronNextRuns(schedule: string, timezone?: string, count = 5): Date[] {
+  const calculator = new Cron(schedule, { paused: true, timezone });
+  try {
+    return calculator.nextRuns(Math.max(1, Math.min(20, count)));
+  } finally {
+    calculator.stop();
+  }
+}
+
+function cronStateKey(env: string, workflow: string, schedule: string, timezone?: string): string {
+  const hash = createHash("sha1").update(`${schedule}|${timezone ?? ""}`).digest("hex").slice(0, 12);
+  return `_cron:${env}:${workflow}:${hash}`;
+}
+
 /**
  * Runs cron triggers, HTTP poll sources and due suspensions. Only the
  * production environment is scheduled by default; the development environment
@@ -28,6 +44,14 @@ const POLL_STATE_NAMESPACE = "_sources";
  */
 export function startScheduler(options: SchedulerOptions): SchedulerHandle {
   const log = options.log ?? ((message: string) => console.log(message));
+  const dropped = (workflow: Workflow, event: string): void => {
+    logStructured("queue full, event dropped", {
+      level: "warn",
+      env: options.env,
+      workflow: workflow.name,
+      event,
+    });
+  };
   let workflows = options.workflows;
   const jobs: Cron[] = [];
   const timers: NodeJS.Timeout[] = [];
@@ -44,40 +68,89 @@ export function startScheduler(options: SchedulerOptions): SchedulerHandle {
     for (const workflow of workflows) {
       for (const trigger of workflow.triggers) {
         if (trigger.type === "cron") {
+          const stateKey = cronStateKey(options.env, workflow.name, trigger.schedule, trigger.timezone);
+          const fire = (payload: Record<string, unknown>): void => {
+            const event: Event = {
+              id: newEventId(),
+              type: "cron",
+              at: new Date().toISOString(),
+              payload,
+              headers: {},
+              query: {},
+            };
+            const run = dispatch(options.store, workflow, event, {
+              env: options.env,
+              emit: options.emit,
+            });
+            if (!run) {
+              dropped(workflow, "cron");
+              return;
+            }
+            options.store.setSetting(stateKey, new Date().toISOString());
+            logStructured(`started ${run.runId}`, {
+              env: options.env,
+              workflow: workflow.name,
+              runId: run.runId,
+              event: "cron",
+            });
+            run.done
+              .then((result) =>
+                logStructured(`${result.id} ${result.status} (${result.durationMs}ms)`, {
+                  env: options.env,
+                  workflow: workflow.name,
+                  runId: result.id,
+                  event: "cron",
+                })
+              )
+              .catch((err: unknown) =>
+                logStructured(String(err), {
+                  level: "error",
+                  env: options.env,
+                  workflow: workflow.name,
+                  event: "cron",
+                })
+              );
+          };
+
           const job = new Cron(
             trigger.schedule,
             { timezone: trigger.timezone, protect: true },
-            () => {
-              const event: Event = {
-                id: newEventId(),
-                type: "cron",
-                at: new Date().toISOString(),
-                payload: { schedule: trigger.schedule },
-                headers: {},
-                query: {},
-              };
-              const run = dispatch(options.store, workflow, event, {
-                env: options.env,
-                emit: options.emit,
-              });
-              if (!run) {
-                log(`[cron] ${workflow.name}: queue full, event dropped`);
-                return;
-              }
-              log(`[cron] ${workflow.name}: started ${run.runId}`);
-              run.done
-                .then((result) =>
-                  log(`[cron] ${workflow.name}: ${result.id} ${result.status} (${result.durationMs}ms)`)
-                )
-                .catch((err: unknown) => log(`[cron] ${workflow.name}: ${String(err)}`));
-            }
+            () => fire({ schedule: trigger.schedule })
           );
           jobs.push(job);
+
+          if (trigger.catchUp) {
+            const last = options.store.getSetting(stateKey);
+            const lastAt = last ? Date.parse(last) : NaN;
+            if (Number.isFinite(lastAt)) {
+              const calculator = new Cron(trigger.schedule, {
+                paused: true,
+                timezone: trigger.timezone,
+              });
+              const missed = calculator.nextRun(new Date(lastAt));
+              calculator.stop();
+              if (missed && missed.getTime() <= Date.now() + 50) {
+                logStructured(`missed ${missed.toISOString()}, catching up once`, {
+                  level: "warn",
+                  env: options.env,
+                  workflow: workflow.name,
+                  event: "cron",
+                });
+                fire({
+                  schedule: trigger.schedule,
+                  catchUp: true,
+                  missedSince: last,
+                });
+              }
+            }
+          }
+
           const next = job.nextRun();
-          log(
-            `[cron] ${workflow.name}: "${trigger.schedule}"${trigger.timezone ? ` (${trigger.timezone})` : ""}, next ${
+          logStructured(
+            `"${trigger.schedule}"${trigger.timezone ? ` (${trigger.timezone})` : ""}, next ${
               next ? next.toISOString() : "never"
-            }`
+            }`,
+            { env: options.env, workflow: workflow.name, event: "cron" }
           );
         } else if (trigger.type === "poll") {
           const interval = Math.max(10, trigger.interval || 60) * 1000;
@@ -160,10 +233,15 @@ export function startScheduler(options: SchedulerOptions): SchedulerHandle {
         emit: options.emit,
       });
       if (!run) {
-        log(`[poll] ${workflow.name}: queue full, event dropped`);
+        dropped(workflow, "poll");
         return;
       }
-      log(`[poll] ${workflow.name}: new item → ${run.runId}`);
+      logStructured(`new item → ${run.runId}`, {
+        env: options.env,
+        workflow: workflow.name,
+        runId: run.runId,
+        event: "poll",
+      });
     }
   }
 

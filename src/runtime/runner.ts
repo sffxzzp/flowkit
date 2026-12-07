@@ -13,7 +13,8 @@ import type {
 } from "../sdk/types.ts";
 import { runCode } from "./code/index.ts";
 import { CancelledError, clearCancel, isCancelled } from "./cancel.ts";
-import { notifyFailure } from "./notify.ts";
+import { logStructured } from "./log.ts";
+import { notifyFailure, resetFailureStreak } from "./notify.ts";
 import type { Store } from "./store.ts";
 
 export type RunStatus = "succeeded" | "failed" | "exited" | "timed_out" | "cancelled" | "suspended";
@@ -31,6 +32,10 @@ export interface RunResult {
 export interface RunOptions {
   /** Reuse an existing run id (resume after a crash). */
   runId?: string;
+  /** The run row was created as `queued`; mark it running instead of creating it. */
+  queued?: boolean;
+  /** Environment name; selects the secret scope. */
+  env: string;
   /** Return checkpointed step results instead of re-running those steps. */
   resume?: boolean;
   /** Pre-populate `steps` — used by the builder's step test. */
@@ -105,7 +110,7 @@ export async function execute(
   store: Store,
   workflow: Workflow,
   event: Event,
-  options: RunOptions = {}
+  options: RunOptions
 ): Promise<RunResult> {
   const id = options.runId ?? `run_${randomUUID().replace(/-/g, "")}`;
   const started = Date.now();
@@ -113,11 +118,23 @@ export async function execute(
   const timeoutMs = workflow.timeoutMs ?? 60_000;
   const deadline = started + timeoutMs;
   const checkpoints = options.resume ? store.completedSteps(id) : new Map<string, unknown>();
-  const secrets = store.getSecrets();
+  const envName = options.env;
+  const secrets = store.getSecrets(envName);
+  const secretValues = Object.values(secrets)
+    .filter((value) => value.length >= 4)
+    .sort((a, b) => b.length - a.length);
+  /** Never persist or stream a registered secret verbatim. */
+  const redact = (message: string): string => {
+    let safe = message;
+    for (const value of secretValues) safe = safe.split(value).join("***");
+    return safe;
+  };
 
   if (options.resume) {
     store.markRunRunning(id);
     store.touchRun(id);
+  } else if (options.queued) {
+    store.markRunRunning(id);
   } else {
     store.createRun({ id, workflow: workflow.name, trigger: event.type, startedAt, event });
   }
@@ -127,10 +144,9 @@ export async function execute(
   let response: HttpResponse | undefined;
 
   const log = (step: string | undefined, level: "info" | "warn" | "error", message: string): void => {
-    store.log(id, step ?? null, level, message);
-    const line = `[${workflow.name}]${step ? ` ${step}:` : ""} ${message}`;
-    if (level === "error") console.error(line);
-    else console.log(line);
+    const safe = redact(message);
+    store.log(id, step ?? null, level, safe);
+    logStructured(safe, { level, env: envName, workflow: workflow.name, runId: id, step });
   };
 
   if (options.resume) log(undefined, "warn", `resuming run (${checkpoints.size} step(s) already done)`);
@@ -229,7 +245,7 @@ export async function execute(
         ) as (steps: unknown, trigger: Event, dollar: Dollar) => boolean;
         keep = evaluate({ ...steps }, event, dollar);
       } catch (err) {
-        const message = `condition failed: ${errorMessage(err)}`;
+        const message = redact(`condition failed: ${errorMessage(err)}`);
         store.saveStep({ runId: id, step: name, status: "failed", durationMs: 0, error: message });
         log(name, "error", message);
         throw Object.assign(new Error(message), { stepReported: true });
@@ -283,7 +299,7 @@ export async function execute(
     }
 
     const durationMs = Date.now() - stepStart;
-    const message = errorMessage(lastError);
+    const message = redact(errorMessage(lastError));
     store.saveStep({ runId: id, step: name, status: "failed", durationMs, error: message });
     log(name, "error", message);
     if (opts.continueOnError) {
@@ -397,7 +413,7 @@ export async function execute(
       log(undefined, "error", err.message);
     } else {
       status = "failed";
-      error = errorMessage(err);
+      error = redact(errorMessage(err));
       if (!(err instanceof Error && "stepReported" in err)) {
         log(undefined, "error", error);
       }
@@ -422,6 +438,10 @@ export async function execute(
   clearCancel(id);
 
   const result: RunResult = { id, workflow: workflow.name, status, error, durationMs, exports, response };
+
+  if (status === "succeeded" || status === "exited") {
+    resetFailureStreak(store, workflow.name);
+  }
 
   if (status === "failed" || status === "timed_out") {
     void notifyFailure(store, workflow, event, result);

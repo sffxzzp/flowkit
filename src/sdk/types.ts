@@ -3,6 +3,11 @@ export interface WebhookTrigger {
   /** Path to mount. Without a leading slash it is mounted under /hooks/. */
   path: string;
   method?: string;
+  /**
+   * Name of the secret used to verify an HMAC-SHA256 body signature
+   * (`x-flowkit-signature: sha256=<hex>`). Unset means no verification.
+   */
+  secret?: string;
 }
 
 export interface CronTrigger {
@@ -10,6 +15,11 @@ export interface CronTrigger {
   /** Standard 5-field cron expression, e.g. "0 8 * * *". */
   schedule: string;
   timezone?: string;
+  /**
+   * After downtime, run once if at least one scheduled fire was missed.
+   * Overlapping live fires are still skipped by croner's protect mode.
+   */
+  catchUp?: boolean;
 }
 
 export interface ManualTrigger {

@@ -77,6 +77,7 @@
     timed_out: "amber",
     cancelled: "gray",
     suspended: "purple",
+    queued: "blue",
     skipped: "gray",
   };
 
@@ -345,7 +346,7 @@
     state.workflows = await api("/api/workflows");
     await loadEnvironments();
     const actions = topbarTitle("Workflows", `Workspace · ${state.env}`);
-    actions.innerHTML = `<input class="search" id="wf-query" type="search" placeholder="Search workflows" value="${h(state.wfQuery)}"><button class="btn primary" id="wf-new">+ New workflow</button>`;
+    actions.innerHTML = `<input class="search" id="wf-query" type="search" placeholder="Search workflows" value="${h(state.wfQuery)}"><button class="btn primary" id="wf-new" data-testid="new-workflow">+ New workflow</button>`;
     view.innerHTML = `
       <div class="section">
         ${state.env === "production" ? `<div class="banner info">Production only lists workflows that have been deployed. Open a workflow in development and press <strong>Deploy</strong> to publish it here.</div>` : ""}
@@ -382,7 +383,7 @@
     grid.innerHTML = workflows
       .map(
         (wf) => `
-      <div class="card pad" style="cursor:pointer" data-open-workflow="${h(wf.name)}">
+      <div class="card pad" style="cursor:pointer" data-open-workflow="${h(wf.name)}" data-testid="workflow-card" data-workflow="${h(wf.name)}">
         <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
           <div style="font-weight:650;font-size:14px">${h(wf.name)}</div>
           <span class="badge ${wf.editable ? "blue" : wf.declarative ? "gray" : "amber"}">${wf.editable ? "editable" : wf.declarative ? "read-only" : "code-first · dev only"}</span>
@@ -395,6 +396,9 @@
         <div class="meta-line" style="margin-top:10px">
           <span>${wf.steps.length} steps</span>
           <span>concurrency ${wf.concurrency}</span>
+          ${wf.queue && (wf.queue.active || wf.queue.pending)
+            ? `<span class="badge blue" title="${h(wf.queue.rejected || 0)} rejected">queue ${wf.queue.active}/${wf.concurrency}${wf.queue.pending ? ` · ${wf.queue.pending} waiting` : ""}</span>`
+            : ""}
           ${wf.pendingChanges ? `<span class="badge amber">undeployed changes</span>` : ""}
         </div>
       </div>`
@@ -410,10 +414,10 @@
   async function openNewWorkflow() {
     let created = "";
     const body = `
-      <div class="field"><label>Name</label><input id="nw-name" type="text" placeholder="my-workflow" autocomplete="off"></div>
+      <div class="field"><label>Name</label><input id="nw-name" data-testid="new-workflow-name" type="text" placeholder="my-workflow" autocomplete="off"></div>
       <div class="field"><label>Description</label><input id="nw-description" type="text" placeholder="What does it do?"></div>
       <div class="field"><label>Template</label>
-        <select id="nw-template">
+        <select id="nw-template" data-testid="new-workflow-template">
           <option value="blank">Blank · manual trigger, one Node step</option>
           <option value="webhook">HTTP webhook · POST /hooks/&lt;name&gt;</option>
           <option value="cron">Schedule · every day at 08:00</option>
@@ -475,9 +479,9 @@
       </div>
       <div class="spacer"></div>
       <div class="toolbar">
-        <button class="btn" id="b-run">Run</button>
-        ${workflow.editable ? `<button class="btn primary" id="b-deploy">Deploy</button>` : ""}
-        <button class="btn" id="b-versions">Versions</button>
+        <button class="btn" id="b-run" data-testid="run-workflow">Run</button>
+        ${workflow.editable ? `<button class="btn primary" id="b-deploy" data-testid="deploy-workflow">Deploy</button>` : `<button class="btn" id="b-trigger" data-testid="trigger-workflow">Trigger now</button>`}
+        <button class="btn" id="b-versions" data-testid="open-versions">Versions</button>
         <button class="btn" id="b-export">Export .ts</button>
         ${workflow.editable ? `<button class="btn" id="b-settings">Settings</button>` : ""}
         ${workflow.editable ? `<button class="btn danger" id="b-delete">Delete</button>` : ""}
@@ -486,6 +490,8 @@
     document.getElementById("b-run").addEventListener("click", () => openRunDialog(workflow));
     const deploy = document.getElementById("b-deploy");
     if (deploy) deploy.addEventListener("click", () => deployWorkflow(workflow));
+    const trigger = document.getElementById("b-trigger");
+    if (trigger) trigger.addEventListener("click", () => triggerNow(workflow));
     document.getElementById("b-versions").addEventListener("click", () => openVersions(workflow));
     document.getElementById("b-export").addEventListener("click", () => {
       window.open(`/api/workflows/${encodeURIComponent(workflow.name)}/export?env=${encodeURIComponent(state.env)}`, "_blank");
@@ -543,7 +549,7 @@
         ${rows || '<div class="sub">manual</div>'}
         ${urls}
       </div>
-      ${workflow.editable ? '<button class="btn xs" id="edit-triggers">Edit</button>' : ""}
+      ${workflow.editable ? '<button class="btn xs" id="edit-triggers" data-testid="edit-triggers">Edit</button>' : ""}
     </div>`;
   }
 
@@ -1044,6 +1050,7 @@
           .map((m) => `<option value="${m}"${(trigger.method || "ANY").toUpperCase() === m ? " selected" : ""}>${m}</option>`)
           .join("")}</select></div>`
       );
+      fields.push(field("secret", "HMAC secret name (optional)", trigger.secret, "WEBHOOK_SECRET"));
     } else if (trigger.type === "cron") {
       fields.push(field("schedule", "Cron expression", trigger.schedule, "0 8 * * *"));
       fields.push(field("timezone", "Timezone", trigger.timezone, "Asia/Shanghai"));
@@ -1057,6 +1064,11 @@
     } else if (trigger.type === "event") {
       fields.push(field("name", "Event name", trigger.name, "ping"));
     }
+    const cronExtra =
+      trigger.type === "cron"
+        ? `<label class="check" style="margin-top:8px"><input data-f="catchUp" type="checkbox"${trigger.catchUp ? " checked" : ""}> Catch up once after downtime</label>
+           <div class="hint" data-cron-preview="${index}"></div>`
+        : "";
     return `<div class="card pad" data-trigger="${index}" style="margin-bottom:8px">
       <div class="search-row">
         <select data-trigger-type>
@@ -1065,9 +1077,10 @@
             .join("")}
         </select>
         <span class="spacer"></span>
-        <button class="btn xs danger" data-remove-trigger="${index}">Remove</button>
+        <button type="button" class="btn xs danger" data-remove-trigger="${index}">Remove</button>
       </div>
       <div class="field-row" style="margin-top:8px">${fields.join("")}</div>
+      ${cronExtra}
     </div>`;
   }
 
@@ -1076,7 +1089,32 @@
     const paintRows = () => {
       const rows = document.getElementById("trigger-rows");
       if (rows) rows.innerHTML = triggers.map(triggerRow).join("");
+      paintCronPreviews();
     };
+    let previewTimer = null;
+    function paintCronPreviews() {
+      const rows = document.getElementById("trigger-rows");
+      if (!rows) return;
+      rows.querySelectorAll("[data-cron-preview]").forEach(async (target) => {
+        const row = target.closest("[data-trigger]");
+        const schedule = row?.querySelector('[data-f="schedule"]')?.value.trim();
+        const timezone = row?.querySelector('[data-f="timezone"]')?.value.trim();
+        if (!schedule) {
+          target.textContent = "";
+          return;
+        }
+        try {
+          const data = await api("/api/triggers/preview", "POST", { schedule, timezone, count: 3 });
+          target.textContent = `Next: ${data.next.map(fmtTime).join(" · ")}`;
+        } catch (err) {
+          target.textContent = err.message;
+        }
+      });
+    }
+    function schedulePreview() {
+      clearTimeout(previewTimer);
+      previewTimer = setTimeout(paintCronPreviews, 450);
+    }
     const readRows = () =>
       Array.from(document.querySelectorAll("[data-trigger]")).map((row, index) => {
         const type = row.querySelector("[data-trigger-type]").value;
@@ -1087,9 +1125,19 @@
         let next;
         if (type === "manual") next = { type, name: get("name") || undefined };
         else if (type === "webhook")
-          next = { type, path: get("path"), method: get("method") === "ANY" ? undefined : get("method") };
+          next = {
+            type,
+            path: get("path"),
+            method: get("method") === "ANY" ? undefined : get("method"),
+            secret: get("secret") || undefined,
+          };
         else if (type === "cron")
-          next = { type, schedule: get("schedule"), timezone: get("timezone") || undefined };
+          next = {
+            type,
+            schedule: get("schedule"),
+            timezone: get("timezone") || undefined,
+            catchUp: row.querySelector('[data-f="catchUp"]')?.checked ? true : undefined,
+          };
         else if (type === "poll")
           next = {
             type,
@@ -1110,7 +1158,7 @@
     const body = `<div id="trigger-rows"></div>
       <div class="search-row">
         <select id="trigger-add-type">${["manual", "webhook", "cron", "poll", "event"].map((t) => `<option value="${t}">${t}</option>`).join("")}</select>
-        <button class="btn sm" id="trigger-add">+ Add trigger</button>
+        <button type="button" class="btn sm" id="trigger-add">+ Add trigger</button>
       </div>
       <div class="banner info">Webhook URLs include the environment prefix. Bare <code>/hooks/…</code> paths still resolve to development.</div>`;
     const promise = openDialog("Triggers", body, [
@@ -1133,11 +1181,17 @@
     if (rows) {
       rows.addEventListener("change", (event) => {
         const select = event.target.closest("[data-trigger-type]");
-        if (!select) return;
-        triggers = readRows();
-        const index = Number(select.closest("[data-trigger]").dataset.trigger);
-        triggers[index] = { type: select.value };
-        paintRows();
+        if (select) {
+          triggers = readRows();
+          const index = Number(select.closest("[data-trigger]").dataset.trigger);
+          triggers[index] = { type: select.value };
+          paintRows();
+          return;
+        }
+        if (event.target.closest('[data-f="schedule"], [data-f="timezone"]')) schedulePreview();
+      });
+      rows.addEventListener("input", (event) => {
+        if (event.target.closest('[data-f="schedule"], [data-f="timezone"]')) schedulePreview();
       });
       rows.addEventListener("click", (event) => {
         const remove = event.target.closest("[data-remove-trigger]");
@@ -1199,12 +1253,34 @@
   }
 
   async function deployWorkflow(workflow) {
-    if (!(await confirmDialog("Deploy to production", `Deploy ${workflow.name} to production?`, "Deploy"))) return;
-    try {
-      const result = await api(`/api/workflows/${encodeURIComponent(workflow.name)}/deploy`, "POST", {});
-      toast(`Deployed v${result.version}`);
+    const body = `
+      <div class="field"><label>Deploy note (optional)</label><input id="deploy-note" type="text" placeholder="What changed?"></div>
+      <div class="banner info">Deploy <strong>${h(workflow.name)}</strong> to production as a new immutable version. Roll back from Versions at any time.</div>`;
+    const result = await openDialog("Deploy to production", body, [
+      { label: "Cancel", value: "cancel" },
+      {
+        label: "Deploy",
+        value: "ok",
+        variant: "primary",
+        onClick: async () => {
+          const note = document.getElementById("deploy-note").value.trim();
+          const deployed = await api(`/api/workflows/${encodeURIComponent(workflow.name)}/deploy`, "POST", { note });
+          toast(`Deployed v${deployed.version}`);
+        },
+      },
+    ]);
+    if (result === "ok") {
       await refreshBuilder(workflow.name);
       await refreshHealth();
+    }
+  }
+
+  async function triggerNow(workflow) {
+    if (!(await confirmDialog("Trigger in production", `Queue ${workflow.name} now in ${state.env}?`, "Trigger"))) return;
+    try {
+      const queued = await api(`/api/workflows/${encodeURIComponent(workflow.name)}/trigger`, "POST", { payload: { manual: true } });
+      toast("Trigger queued");
+      location.hash = "#/runs/" + encodeURIComponent(queued.runId);
     } catch (err) {
       toast(err.message, "err");
     }
@@ -1212,8 +1288,12 @@
 
   async function openVersions(workflow) {
     let data;
+    let diff = null;
     try {
-      data = await api(`/api/workflows/${encodeURIComponent(workflow.name)}/versions`);
+      [data, diff] = await Promise.all([
+        api(`/api/workflows/${encodeURIComponent(workflow.name)}/versions`),
+        api(`/api/workflows/${encodeURIComponent(workflow.name)}/diff`, "GET", undefined, "development").catch(() => null),
+      ]);
     } catch (err) {
       toast(err.message, "err");
       return;
@@ -1223,16 +1303,30 @@
       ? data.versions
           .map(
             (version) => `<div class="version-row ${version.deployed ? "current" : ""}">
-          <div><div style="font-weight:650">v${version.version}</div><div class="cell-sub">${h(fmtTime(version.createdAt))} · ${version.stepCount} steps</div></div>
+          <div><div style="font-weight:650">v${version.version}</div><div class="cell-sub">${h(fmtTime(version.createdAt))} · ${version.stepCount} steps${version.actor ? ` · ${h(version.actor)}` : ""}</div>${version.note ? `<div class="cell-sub">${h(version.note)}</div>` : ""}</div>
           <span class="spacer"></span>
-          ${version.deployed ? `<span class="badge green">active</span>` : `<button class="btn sm" data-rollback="${version.version}">Activate</button>`}
+          ${version.deployed ? `<span class="badge green">active</span>` : `<button type="button" class="btn sm" data-rollback="${version.version}">Activate</button>`}
         </div>`
           )
           .join("")
       : `<div class="empty">No deployments yet. Deploy from development to create v1.</div>`;
+    const diffRows = diff && diff.changed
+      ? [
+          ...diff.steps
+            .filter((step) => step.status !== "same")
+            .map(
+              (step) => `<div class="version-row"><div><div style="font-weight:650">${h(step.name)}</div><div class="cell-sub">${h(step.status)}${step.after && step.after.language ? ` · ${h(step.after.language)}` : ""}</div></div><span class="spacer"></span><span class="badge ${step.status === "added" ? "green" : step.status === "removed" ? "red" : "amber"}">${h(step.status)}</span></div>`
+            ),
+          ...diff.meta.map(
+            (entry) => `<div class="version-row"><div><div style="font-weight:650">${h(entry.field)}</div><div class="cell-sub">metadata</div></div><span class="spacer"></span><span class="badge amber">changed</span></div>`
+          ),
+        ].join("")
+      : `<div class="empty">Development matches the active production snapshot.</div>`;
     const promise = openDialog(
       `Versions · ${workflow.name}`,
-      `<div class="versions">${rows}</div><div class="banner info" style="margin-top:10px">These versions live in <strong>production</strong>. Activating one switches production immediately; development stays as you left it.</div>`,
+      `<div class="section-label">Undeployed changes</div><div class="versions" data-testid="version-diff">${diffRows}</div>
+       <div class="section-label" style="margin-top:14px">Deployed versions</div><div class="versions" data-testid="version-list">${rows}</div>
+       <div class="banner info" style="margin-top:10px">These versions live in <strong>production</strong>. Activating one switches production immediately; development stays as you left it.</div>`,
       [{ label: "Close", value: "close" }],
       { wide: true }
     );
@@ -1299,7 +1393,7 @@
             <select id="runs-workflow"><option value="">All workflows</option>${state.workflows
               .map((wf) => `<option value="${h(wf.name)}"${state.runs.workflow === wf.name ? " selected" : ""}>${h(wf.name)}</option>`)
               .join("")}</select>
-            <select id="runs-status"><option value="">All statuses</option>${["succeeded", "failed", "running", "exited", "timed_out", "cancelled", "suspended"]
+            <select id="runs-status"><option value="">All statuses</option>${["succeeded", "failed", "queued", "running", "exited", "timed_out", "cancelled", "suspended"]
               .map((s) => `<option value="${s}"${state.runs.status === s ? " selected" : ""}>${s}</option>`)
               .join("")}</select>
             <input class="search" id="runs-q" type="search" placeholder="Search id / error" value="${h(state.runs.q)}">
@@ -1372,7 +1466,7 @@
       </div>
       <div class="spacer"></div>
       <div class="toolbar">
-        ${run.status === "running" || run.status === "suspended" ? `<button class="btn danger" id="run-cancel">Cancel</button>` : `<button class="btn" id="run-replay">Replay</button>`}
+        ${run.status === "running" || run.status === "suspended" || run.status === "queued" ? `<button class="btn danger" id="run-cancel">Cancel</button>` : `<button class="btn" id="run-replay">Replay</button>`}
         <button class="btn" id="run-refresh">Refresh</button>
       </div>`;
     const cancel = document.getElementById("run-cancel");
@@ -1412,7 +1506,7 @@
     view.innerHTML = `
       ${run.status === "suspended" ? `<div class="banner warn" style="margin-bottom:12px"><strong>Suspended.</strong>&nbsp;The run is waiting on a persisted delay and will resume automatically.</div>` : ""}
       <div class="grid-3">
-        <div class="card stat"><div class="label">Status</div><div class="value" style="font-size:18px">${statusBadge(run.status)}</div><div class="sub">trigger ${h(run.trigger)}</div></div>
+        <div class="card stat"><div class="label">Status</div><div class="value" style="font-size:18px" data-testid="run-status" data-status="${h(run.status)}">${statusBadge(run.status)}</div><div class="sub">trigger ${h(run.trigger)}</div></div>
         <div class="card stat"><div class="label">Duration</div><div class="value">${h(fmtDuration(run.duration_ms))}</div><div class="sub">${h(fmtTime(run.started_at))}</div></div>
         <div class="card stat"><div class="label">Run id</div><div class="value mono" style="font-size:13px;word-break:break-all">${h(run.id)}</div><div class="sub">${detail.steps.length} steps · ${detail.logs.length} logs</div></div>
       </div>
@@ -1449,8 +1543,12 @@
       });
     });
 
-    if (run.status === "running" || run.status === "suspended" || run.status === "pending") {
+    if (run.status === "running" || run.status === "suspended") {
       startRunStream(run.id);
+    } else if (run.status === "queued") {
+      setTimeout(() => {
+        if (location.hash === "#/runs/" + encodeURIComponent(run.id)) renderRun(run.id);
+      }, 900);
     }
   }
 
@@ -1458,7 +1556,7 @@
     const box = document.getElementById("run-tab-body");
     if (!box || !state.runDetail) return;
     if (state.runTab === "logs") {
-      box.innerHTML = `<div class="log-list" id="run-log-box">${state.runDetail.logs.map(logLine).join("")}</div>`;
+      box.innerHTML = `<div class="log-list" id="run-log-box" data-testid="run-logs">${state.runDetail.logs.map(logLine).join("")}</div>`;
       const logBox = document.getElementById("run-log-box");
       if (logBox) logBox.scrollTop = logBox.scrollHeight;
       return;
@@ -1870,7 +1968,8 @@
   async function renderSecrets() {
     const secrets = await api("/api/secrets");
     const actions = topbarTitle("Secrets", `Workspace · ${state.env}`);
-    actions.innerHTML = `<button class="btn primary" id="secret-add">+ Add secret</button>`;
+    const otherEnv = state.env === "development" ? "production" : "development";
+    actions.innerHTML = `<button class="btn" id="secret-copy" data-testid="copy-secrets">Copy to ${otherEnv}</button><button class="btn primary" id="secret-add" data-testid="add-secret">+ Add secret</button>`;
     view.innerHTML = `
       <div class="banner info" style="margin-bottom:12px">Secrets are scoped to <strong>${h(state.env)}</strong> and available to code as <code>$.secret("NAME")</code> or <code>process.env.NAME</code>. Values are never returned to the browser.</div>
       <div class="card">
@@ -1891,6 +1990,16 @@
         </table></div>
       </div>`;
     document.getElementById("secret-add").addEventListener("click", () => openSecretDialog(null));
+    document.getElementById("secret-copy").addEventListener("click", async () => {
+      if (!(await confirmDialog("Copy secrets", `Copy ${state.env} secrets into ${otherEnv}? Existing values are kept.`, "Copy"))) return;
+      try {
+        const result = await api("/api/secrets/copy", "POST", { from: state.env, to: otherEnv });
+        toast(`Copied ${result.copied} secret(s) to ${otherEnv}`);
+        await renderSecrets();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
     view.querySelectorAll("[data-secret-edit]").forEach((button) => {
       button.addEventListener("click", () => openSecretDialog(button.dataset.secretEdit));
     });
@@ -1964,8 +2073,27 @@
           <div class="card-head"><h2>Error handling</h2><span class="spacer"></span><span class="meta-line">${h(state.env)}</span></div>
           <div class="card-body" style="display:flex;flex-direction:column;gap:11px">
             <div class="field"><label>Failure webhook URL</label><input id="set-webhook" type="text" placeholder="https://example.com/flowkit-errors" value="${h(settings.error_webhook || "")}"></div>
-            <div class="field"><label>Error event name</label><input id="set-event" type="text" placeholder="error" value="${h(settings.error_event || "")}"><div class="hint">When a run fails, this event is emitted to workflows with a matching event trigger.</div></div>
-            <div><button class="btn primary" id="set-save">Save settings</button></div>
+            <div class="field-row">
+              <div class="field"><label>Error event name</label><input id="set-event" type="text" placeholder="error" value="${h(settings.error_event || "")}"><div class="hint">Emitted to workflows with a matching event trigger.</div></div>
+              <div class="field"><label>Alert after N failures</label><input id="set-alert" type="number" min="1" value="${h(settings.alert_after_failures || "1")}"><div class="hint">Consecutive failures before the webhook fires.</div></div>
+            </div>
+            <div><button class="btn primary" id="set-save" data-testid="save-settings">Save settings</button></div>
+          </div>
+        </div>
+
+        <div class="card">
+          <div class="card-head"><h2>Retention</h2><span class="spacer"></span><span class="meta-line">database ${h((settings.dbSizeBytes / 1024 / 1024).toFixed(2))} MB</span></div>
+          <div class="card-body" style="display:flex;flex-direction:column;gap:11px">
+            <div class="field-row">
+              <div class="field"><label>Keep runs for (days)</label><input id="set-retention" type="number" min="0" value="${h(settings.retention_days)}"></div>
+              <div class="field"><label>Max runs per workflow</label><input id="set-maxruns" type="number" min="1" value="${h(settings.max_runs_per_workflow)}"></div>
+              <div class="field"><label>Max versions per workflow</label><input id="set-maxversions" type="number" min="1" value="${h(settings.max_versions_per_workflow)}"></div>
+            </div>
+            <div class="search-row">
+              <button class="btn primary" id="set-retention-save">Save retention</button>
+              <button class="btn" id="set-prune">Prune now</button>
+              <span class="hint">Running and suspended runs are never removed. The deployed version is always kept.</span>
+            </div>
           </div>
         </div>
 
@@ -1976,6 +2104,7 @@
             <a class="btn" href="/metrics" target="_blank">Metrics</a>
             <a class="btn" href="/api/backup?env=${encodeURIComponent(state.env)}">Download SQLite backup</a>
             <a class="btn" href="#/secrets">Secrets</a>
+            <a class="btn" href="/auth/logout">Sign out</a>
           </div>
         </div>
         <div class="banner info">Two isolated SQLite files live under <code>.data/</code>: <code>development.db</code> and <code>production.db</code>. Deploy copies steps, triggers and settings from development to production and creates a version you can roll back to.</div>
@@ -1985,8 +2114,32 @@
         await api("/api/settings", "PUT", {
           error_webhook: document.getElementById("set-webhook").value.trim(),
           error_event: document.getElementById("set-event").value.trim(),
+          alert_after_failures: Number(document.getElementById("set-alert").value),
         });
         toast("Settings saved");
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+    document.getElementById("set-retention-save").addEventListener("click", async () => {
+      try {
+        await api("/api/settings", "PUT", {
+          retention_days: Number(document.getElementById("set-retention").value),
+          max_runs_per_workflow: Number(document.getElementById("set-maxruns").value),
+          max_versions_per_workflow: Number(document.getElementById("set-maxversions").value),
+        });
+        toast("Retention saved");
+        await renderSettings();
+      } catch (err) {
+        toast(err.message, "err");
+      }
+    });
+    document.getElementById("set-prune").addEventListener("click", async () => {
+      try {
+        const result = await api("/api/maintenance/prune", "POST", {});
+        const total = result.pruned.reduce((sum, entry) => sum + entry.runs, 0);
+        toast(`Pruned ${total} run(s)`);
+        await renderSettings();
       } catch (err) {
         toast(err.message, "err");
       }

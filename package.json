@@ -16,6 +16,7 @@
     "show": "node src/cli.ts show",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.ts",
+    "test:ui": "playwright test -c test/ui/playwright.config.ts",
     "build:ui": "esbuild src/ui/editor-src.js --bundle --minify --format=iife --outfile=src/ui/vendor/codemirror.js"
   },
   "dependencies": {
@@ -27,6 +28,7 @@
     "@codemirror/lang-python": "^6.2.1",
     "@codemirror/state": "^6.7.6",
     "@codemirror/view": "^6.44.2",
+    "@playwright/test": "^1.65.2",
     "@types/node": "^24.10.1",
     "codemirror": "^6.0.2",
     "esbuild": "^0.28.2",

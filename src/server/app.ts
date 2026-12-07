@@ -1,11 +1,17 @@
 import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { basename, join, resolve } from "node:path";
-import { Cron } from "croner";
 import type { Event, Trigger, Workflow, WorkflowStepDef } from "../sdk/types.ts";
 import { normalizeLanguage } from "../runtime/code/index.ts";
 import { requestCancel } from "../runtime/cancel.ts";
-import { dispatch, forgetQueue, newEventId, queueFor } from "../runtime/dispatch.ts";
+import {
+  dispatch,
+  forgetQueue,
+  globalQueueStats,
+  newEventId,
+  queueSnapshot,
+  type DispatchResult,
+} from "../runtime/dispatch.ts";
 import {
   DEFAULT_ENV,
   ENVIRONMENTS,
@@ -14,12 +20,32 @@ import {
   type RuntimeEnv,
 } from "../runtime/environments.ts";
 import { createEmitter } from "../runtime/emit.ts";
+import { pruneEnvironment, retentionFor } from "../runtime/maintenance.ts";
 import { dataDir, workflowsDir } from "../runtime/paths.ts";
-import { deployWorkflow, pendingChanges, PublishError, rollbackWorkflow } from "../runtime/publish.ts";
+import {
+  deployWorkflow,
+  diffWorkflow,
+  pendingChanges,
+  PublishError,
+  rollbackWorkflow,
+} from "../runtime/publish.ts";
 import { execute } from "../runtime/runner.ts";
+import { cronNextRuns } from "../runtime/scheduler.ts";
 import { applyMeta, applySteps, readSteps, workflowSource, workflowSourceFor } from "../runtime/steps.ts";
 import type { Store } from "../runtime/store.ts";
 import { webhookBase, webhookPath } from "../runtime/webhooks.ts";
+import {
+  authFromEnv,
+  clearedCookie,
+  isAuthorized,
+  isCookieAuth,
+  isSameOrigin,
+  isSecureRequest,
+  loginPage,
+  sessionCookie,
+  tokensMatch,
+  verifyWebhookSignature,
+} from "./auth.ts";
 
 const UI_FILE = resolve(import.meta.dirname, "..", "ui", "index.html");
 const MAX_BODY_BYTES = 2 * 1024 * 1024;
@@ -27,6 +53,7 @@ const MAX_BODY_BYTES = 2 * 1024 * 1024;
 export interface WebhookRoute {
   env: EnvName;
   workflow: Workflow;
+  trigger: Trigger;
   method?: string;
   /** Path the runtime answers on, including the environment prefix. */
   path: string;
@@ -38,6 +65,10 @@ export interface AppOptions {
   host: string;
   reload: (env: EnvName) => Promise<void>;
   log?: (message: string) => void;
+  /** Overrides FLOWKIT_TOKEN; unset keeps the server open for local use. */
+  token?: string;
+  /** Recorded on deploys; defaults to FLOWKIT_ACTOR or "local". */
+  actor?: string;
 }
 
 interface StepView {
@@ -63,7 +94,14 @@ interface WorkflowView {
   maxQueue: number;
   timeoutMs: number;
   syncResponse: boolean;
-  queue: { active: number; pending: number };
+  queue: {
+    active: number;
+    pending: number;
+    rejected: number;
+    oldestWaitMs: number;
+    concurrency: number;
+    maxQueue: number;
+  };
   lastRun: ReturnType<Store["listRuns"]>[number] | null;
   editable: boolean;
   declarative: boolean;
@@ -78,6 +116,12 @@ export function startApp(options: AppOptions): {
   webhooks: () => WebhookRoute[];
 } {
   const log = options.log ?? console.log;
+  const envAuth = authFromEnv();
+  const auth = {
+    token: options.token ?? envAuth.token,
+    actor: options.actor ?? envAuth.actor,
+  };
+  let sseConnections = 0;
 
   function findWorkflow(env: RuntimeEnv, name: string): Workflow | undefined {
     return env.workflows.find((candidate) => candidate.name === name);
@@ -130,7 +174,7 @@ export function startApp(options: AppOptions): {
   }
 
   function describe(env: RuntimeEnv, workflow: Workflow): WorkflowView {
-    const queue = queueFor(env.name, workflow);
+    const queue = queueSnapshot(env.name, workflow);
     const meta = env.store.getWorkflowMeta(workflow.name);
     return {
       name: workflow.name,
@@ -143,7 +187,7 @@ export function startApp(options: AppOptions): {
       maxQueue: workflow.maxQueue ?? 100,
       timeoutMs: workflow.timeoutMs ?? 60_000,
       syncResponse: Boolean(workflow.syncResponse),
-      queue: { active: queue.active, pending: queue.pending },
+      queue,
       lastRun: env.store.listRuns(workflow.name, 1)[0] ?? null,
       editable: env.name === "development" && Boolean(workflow.declarative),
       declarative: Boolean(workflow.declarative),
@@ -162,7 +206,7 @@ export function startApp(options: AppOptions): {
           if (trigger.type !== "webhook") continue;
           const path = webhookPath(trigger, envName);
           if (!path) continue;
-          routes.push({ env: envName, workflow, method: trigger.method, path });
+          routes.push({ env: envName, workflow, trigger, method: trigger.method, path });
         }
       }
     }
@@ -176,7 +220,7 @@ export function startApp(options: AppOptions): {
         for (const trigger of workflow.triggers) {
           if (trigger.type !== "webhook") continue;
           if (webhookPath(trigger, envName) === path) {
-            return { env: envName, workflow, method: trigger.method, path };
+            return { env: envName, workflow, trigger, method: trigger.method, path };
           }
         }
       }
@@ -188,7 +232,7 @@ export function startApp(options: AppOptions): {
         for (const trigger of workflow.triggers) {
           if (trigger.type !== "webhook") continue;
           if (webhookBase(trigger) === path) {
-            return { env: envName, workflow, method: trigger.method, path };
+            return { env: envName, workflow, trigger, method: trigger.method, path };
           }
         }
       }
@@ -214,6 +258,26 @@ export function startApp(options: AppOptions): {
       emitters.set(envName, emit);
     }
     return emit;
+  }
+
+  function sendQueueFull(res: ServerResponse): void {
+    res.setHeader("retry-after", "5");
+    sendJson(res, 429, { error: "queue_full", retryAfter: 5 });
+  }
+
+  /** Enqueue a run or answer 429; the caller only has to handle success. */
+  function enqueueRun(
+    res: ServerResponse,
+    env: RuntimeEnv,
+    workflow: Workflow,
+    event: Event
+  ): DispatchResult | null {
+    const queued = dispatch(env.store, workflow, event, {
+      env: env.name,
+      emit: emitter(env.name),
+    });
+    if (!queued) sendQueueFull(res);
+    return queued;
   }
 
   function requireEditable(res: ServerResponse, env: RuntimeEnv): boolean {
@@ -264,12 +328,23 @@ export function startApp(options: AppOptions): {
           if (typeof value.path !== "string" || !value.path.trim()) {
             throw new Error("webhook trigger needs a path");
           }
+          if (
+            value.secret !== undefined &&
+            value.secret !== null &&
+            (typeof value.secret !== "string" || !/^[A-Za-z_][A-Za-z0-9_]*$/.test(value.secret))
+          ) {
+            throw new Error("webhook secret must be a secret name (letters, digits, underscores)");
+          }
           trigger = {
             type: "webhook",
             path: value.path.trim(),
             method:
               typeof value.method === "string" && value.method.trim()
                 ? value.method.trim().toUpperCase()
+                : undefined,
+            secret:
+              typeof value.secret === "string" && value.secret.trim()
+                ? value.secret.trim()
                 : undefined,
           };
           break;
@@ -278,15 +353,22 @@ export function startApp(options: AppOptions): {
           if (typeof value.schedule !== "string" || !value.schedule.trim()) {
             throw new Error("cron trigger needs a schedule");
           }
+          const timezone =
+            typeof value.timezone === "string" && value.timezone.trim()
+              ? value.timezone.trim()
+              : undefined;
           try {
-            new Cron(value.schedule.trim()).nextRun();
-          } catch {
-            throw new Error(`invalid cron expression "${value.schedule}"`);
+            cronNextRuns(value.schedule.trim(), timezone, 1);
+          } catch (err) {
+            throw new Error(
+              `invalid cron schedule or timezone: ${errorMessage(err)} ("${value.schedule}")`
+            );
           }
           trigger = {
             type: "cron",
             schedule: value.schedule.trim(),
-            timezone: typeof value.timezone === "string" ? value.timezone : undefined,
+            timezone,
+            catchUp: value.catchUp === true ? true : undefined,
           };
           break;
         }
@@ -426,6 +508,65 @@ export function startApp(options: AppOptions): {
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
     const path = url.pathname;
     const method = req.method ?? "GET";
+    const webhookRoute = findWebhook(path);
+
+    // ---------------------------------------------------------------- auth
+    if (auth.token) {
+      if (path === "/login" && method === "GET") {
+        if (isAuthorized(req, auth.token)) {
+          redirect(res, "/");
+          return;
+        }
+        sendHtml(res, 200, loginPage());
+        return;
+      }
+      if (path === "/auth/login" && method === "POST") {
+        if (!isSameOrigin(req)) {
+          sendHtml(res, 403, loginPage("Cross-origin sign-in is not allowed."));
+          return;
+        }
+        const raw = await readBody(req).catch(() => "");
+        const provided = new URLSearchParams(raw).get("token") ?? "";
+        if (!tokensMatch(provided, auth.token)) {
+          sendHtml(res, 401, loginPage("That token is not valid."));
+          return;
+        }
+        res.writeHead(303, {
+          location: "/",
+          "set-cookie": sessionCookie(auth.token, isSecureRequest(req)),
+          "cache-control": "no-store",
+        });
+        res.end();
+        return;
+      }
+      if (path === "/auth/logout") {
+        res.writeHead(303, {
+          location: "/login",
+          "set-cookie": clearedCookie(),
+          "cache-control": "no-store",
+        });
+        res.end();
+        return;
+      }
+
+      const isApi = path.startsWith("/api/") || path === "/metrics";
+      const isPublic =
+        path === "/api/health" || path.startsWith("/ui/") || Boolean(webhookRoute);
+      if (!isPublic && !isAuthorized(req, auth.token)) {
+        if (isApi) {
+          res.setHeader("www-authenticate", "Bearer");
+          sendJson(res, 401, { error: "unauthorized" });
+        } else {
+          redirect(res, "/login");
+        }
+        return;
+      }
+      const mutating = method === "POST" || method === "PUT" || method === "PATCH" || method === "DELETE";
+      if (mutating && isCookieAuth(req, auth.token) && !isSameOrigin(req)) {
+        sendJson(res, 403, { error: "cross-origin request rejected" });
+        return;
+      }
+    }
 
     if (path === "/api/health") {
       sendJson(res, 200, {
@@ -434,7 +575,11 @@ export function startApp(options: AppOptions): {
         environments: ENVIRONMENTS.map((name) => ({
           name,
           workflows: options.envs[name].workflows.length,
+          runs: options.envs[name].store.stats().runs,
+          dbSizeBytes: options.envs[name].store.dbSizeBytes(),
         })),
+        queues: globalQueueStats(),
+        sseConnections,
       });
       return;
     }
@@ -446,7 +591,21 @@ export function startApp(options: AppOptions): {
         for (const [key, value] of Object.entries(stats)) {
           lines.push(`flowkit_${key}{env="${envName}"} ${value}`);
         }
+        lines.push(`flowkit_db_bytes{env="${envName}"} ${options.envs[envName].store.dbSizeBytes()}`);
+        for (const workflow of options.envs[envName].workflows) {
+          const queue = queueSnapshot(envName, workflow);
+          const labels = `env="${envName}",workflow="${workflow.name}"`;
+          lines.push(`flowkit_queue_active{${labels}} ${queue.active}`);
+          lines.push(`flowkit_queue_pending{${labels}} ${queue.pending}`);
+          lines.push(`flowkit_queue_rejected{${labels}} ${queue.rejected}`);
+          lines.push(`flowkit_queue_oldest_wait_ms{${labels}} ${queue.oldestWaitMs}`);
+        }
       }
+      const global = globalQueueStats();
+      lines.push(`flowkit_global_active ${global.active}`);
+      lines.push(`flowkit_global_rejected ${global.rejected}`);
+      lines.push(`flowkit_global_limit ${global.limit}`);
+      lines.push(`flowkit_sse_connections ${sseConnections}`);
       res.writeHead(200, { "content-type": "text/plain; version=0.0.4" });
       res.end(`${lines.join("\n")}\n`);
       return;
@@ -482,6 +641,41 @@ export function startApp(options: AppOptions): {
     const env = envOf(req, url);
     if (!env) {
       sendJson(res, 400, { error: `unknown environment; use one of ${ENVIRONMENTS.join(", ")}` });
+      return;
+    }
+
+    if (path === "/api/queues" && method === "GET") {
+      sendJson(res, 200, {
+        global: globalQueueStats(),
+        queues: ENVIRONMENTS.flatMap((envName) =>
+          options.envs[envName].workflows.map((workflow) => ({
+            env: envName,
+            workflow: workflow.name,
+            ...queueSnapshot(envName, workflow),
+          }))
+        ),
+      });
+      return;
+    }
+
+    if (path === "/api/triggers/preview" && method === "POST") {
+      const body = await readJson(req);
+      const schedule = typeof body?.schedule === "string" ? body.schedule.trim() : "";
+      const timezone =
+        typeof body?.timezone === "string" && body.timezone.trim() ? body.timezone.trim() : undefined;
+      const count = Number(body?.count ?? 5);
+      if (!schedule) {
+        sendJson(res, 400, { error: "schedule is required" });
+        return;
+      }
+      try {
+        const next = cronNextRuns(schedule, timezone, Number.isFinite(count) ? count : 5).map((date) =>
+          date.toISOString()
+        );
+        sendJson(res, 200, { next });
+      } catch (err) {
+        sendJson(res, 400, { error: errorMessage(err) });
+      }
       return;
     }
 
@@ -712,7 +906,9 @@ export function startApp(options: AppOptions): {
       const workflow = requireWorkflow(res, env, decodeURIComponent(deployMatch[1]));
       if (!workflow) return;
       try {
-        const version = deployWorkflow(options.envs, workflow.name);
+        const body = await readJson(req);
+        const note = typeof body?.note === "string" ? body.note : undefined;
+        const version = deployWorkflow(options.envs, workflow.name, { note, actor: auth.actor });
         await options.reload("production");
         sendJson(res, 200, {
           version,
@@ -736,6 +932,25 @@ export function startApp(options: AppOptions): {
         deployedVersion: target.store.getWorkflowMeta(name)?.deployedVersion ?? null,
         versions: target.store.listVersions(name),
       });
+      return;
+    }
+
+    const diffMatch = path.match(/^\/api\/workflows\/([^/]+)\/diff$/);
+    if (diffMatch && method === "GET") {
+      if (env.name !== "development") {
+        sendJson(res, 400, { error: "compare diffs in the development environment" });
+        return;
+      }
+      const name = decodeURIComponent(diffMatch[1]);
+      const workflow = requireWorkflow(res, env, name);
+      if (!workflow) return;
+      try {
+        sendJson(res, 200, diffWorkflow(options.envs, name));
+      } catch (err) {
+        sendJson(res, err instanceof PublishError ? err.status : 500, {
+          error: errorMessage(err),
+        });
+      }
       return;
     }
 
@@ -769,28 +984,35 @@ export function startApp(options: AppOptions): {
       return;
     }
 
-    const runMatch = path.match(/^\/api\/workflows\/([^/]+)\/run$/);
+    const runMatch = path.match(/^\/api\/workflows\/([^/]+)\/(run|trigger)$/);
     if (runMatch && method === "POST") {
       const workflow = requireWorkflow(res, env, decodeURIComponent(runMatch[1]));
       if (!workflow) return;
       const body = await readJson(req);
+      const key = idempotencyKey(req.headers, body);
+      if (key) {
+        const existing = env.store.getIdempotentRun(env.name, workflow.name, key);
+        if (existing) {
+          sendJson(res, 202, { runId: existing, deduplicated: true });
+          return;
+        }
+      }
+      const trigger = runMatch[2] === "trigger" ? "trigger" : "manual";
       const event: Event = {
         id: newEventId(),
         type: "manual",
         at: new Date().toISOString(),
-        payload: body?.payload ?? body?.event ?? body ?? null,
+        payload: {
+          ...(body?.payload && typeof body.payload === "object" ? (body.payload as object) : {}),
+          ...(trigger === "trigger" ? { manualTrigger: true } : {}),
+        },
         headers: {},
         query: {},
       };
-      const queued = dispatch(env.store, workflow, event, {
-        env: env.name,
-        emit: emitter(env.name),
-      });
-      if (!queued) {
-        sendJson(res, 503, { error: "queue_full" });
-        return;
-      }
-      sendJson(res, 202, { runId: queued.runId });
+      const queued = enqueueRun(res, env, workflow, event);
+      if (!queued) return;
+      if (key) env.store.saveIdempotency(env.name, workflow.name, key, queued.runId);
+      sendJson(res, 202, { runId: queued.runId, manualTrigger: trigger === "trigger" });
       return;
     }
 
@@ -844,6 +1066,7 @@ export function startApp(options: AppOptions): {
         },
       };
       const result = await execute(env.store, synthetic, event, {
+        env: env.name,
         seedSteps: seed,
         emit: emitter(env.name),
       });
@@ -1073,6 +1296,18 @@ export function startApp(options: AppOptions): {
         sendJson(res, 404, { error: "run not found" });
         return;
       }
+      if (status === "queued") {
+        requestCancel(id);
+        env.store.finishRun({
+          id,
+          status: "cancelled",
+          finishedAt: new Date().toISOString(),
+          durationMs: 0,
+          error: null,
+        });
+        sendJson(res, 200, { ok: true, status: "cancelled" });
+        return;
+      }
       if (status === "suspended") {
         env.store.deleteSuspension(id);
         env.store.finishRun({
@@ -1119,14 +1354,8 @@ export function startApp(options: AppOptions): {
         return;
       }
       const replay: Event = { ...event, id: newEventId("evt_replay"), at: new Date().toISOString() };
-      const queued = dispatch(env.store, workflow, replay, {
-        env: env.name,
-        emit: emitter(env.name),
-      });
-      if (!queued) {
-        sendJson(res, 503, { error: "queue_full" });
-        return;
-      }
+      const queued = enqueueRun(res, env, workflow, replay);
+      if (!queued) return;
       sendJson(res, 202, { runId: queued.runId });
       return;
     }
@@ -1182,14 +1411,8 @@ export function startApp(options: AppOptions): {
         method: stored.method ?? undefined,
         name: stored.name ?? undefined,
       };
-      const queued = dispatch(env.store, workflow, event, {
-        env: env.name,
-        emit: emitter(env.name),
-      });
-      if (!queued) {
-        sendJson(res, 503, { error: "queue_full" });
-        return;
-      }
+      const queued = enqueueRun(res, env, workflow, event);
+      if (!queued) return;
       sendJson(res, 202, { runId: queued.runId });
       return;
     }
@@ -1298,7 +1521,24 @@ export function startApp(options: AppOptions): {
     }
 
     if (path === "/api/secrets" && method === "GET") {
-      sendJson(res, 200, env.store.listSecrets());
+      sendJson(res, 200, env.store.listSecrets(env.name));
+      return;
+    }
+
+    if (path === "/api/secrets/copy" && method === "POST") {
+      const body = await readJson(req);
+      const from = typeof body?.from === "string" ? body.from : env.name;
+      const to = typeof body?.to === "string" ? body.to : from === "development" ? "production" : "development";
+      if (!isEnvName(from) || !isEnvName(to)) {
+        sendJson(res, 400, { error: `from/to must be one of ${ENVIRONMENTS.join(", ")}` });
+        return;
+      }
+      if (from === to) {
+        sendJson(res, 400, { error: "from and to must differ" });
+        return;
+      }
+      const copied = options.envs[from].store.copySecrets(from, to, body?.overwrite === true);
+      sendJson(res, 200, { ok: true, copied, from, to });
       return;
     }
 
@@ -1313,23 +1553,30 @@ export function startApp(options: AppOptions): {
         sendJson(res, 400, { error: "value is required" });
         return;
       }
-      env.store.setSecret(name, body.value);
-      sendJson(res, 200, { ok: true, name });
+      env.store.setSecret(env.name, name, body.value);
+      sendJson(res, 200, { ok: true, name, env: env.name });
       return;
     }
 
     const secretMatch = path.match(/^\/api\/secrets\/([^/]+)$/);
     if (secretMatch && method === "DELETE") {
-      env.store.deleteSecret(decodeURIComponent(secretMatch[1]));
+      env.store.deleteSecret(env.name, decodeURIComponent(secretMatch[1]));
       sendJson(res, 200, { ok: true });
       return;
     }
 
     if (path === "/api/settings" && method === "GET") {
       const settings = env.store.listSettings();
+      const retention = retentionFor(env);
       sendJson(res, 200, {
         error_webhook: settings.error_webhook ?? "",
         error_event: settings.error_event ?? "",
+        alert_after_failures: settings.alert_after_failures ?? "1",
+        retention_days: String(retention.retentionDays),
+        max_runs_per_workflow: String(retention.maxRunsPerWorkflow),
+        max_versions_per_workflow: String(retention.maxVersionsPerWorkflow),
+        retention,
+        dbSizeBytes: env.store.dbSizeBytes(),
       });
       return;
     }
@@ -1340,10 +1587,34 @@ export function startApp(options: AppOptions): {
         sendJson(res, 400, { error: "body is required" });
         return;
       }
-      for (const key of ["error_webhook", "error_event"]) {
-        if (typeof body[key] === "string") env.store.setSetting(key, body[key] as string);
+      try {
+        for (const key of ["error_webhook", "error_event"]) {
+          if (typeof body[key] === "string") env.store.setSetting(key, body[key] as string);
+        }
+        for (const [key, min] of [
+          ["alert_after_failures", 1],
+          ["retention_days", 0],
+          ["max_runs_per_workflow", 1],
+          ["max_versions_per_workflow", 1],
+        ] as const) {
+          if (body[key] === undefined) continue;
+          const value = Number(body[key]);
+          if (!Number.isInteger(value) || value < min) {
+            throw new Error(`${key} must be an integer >= ${min}`);
+          }
+          env.store.setSetting(key, String(value));
+        }
+      } catch (err) {
+        sendJson(res, 400, { error: errorMessage(err) });
+        return;
       }
       sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (path === "/api/maintenance/prune" && method === "POST") {
+      const summaries = ENVIRONMENTS.map((envName) => pruneEnvironment(options.envs[envName]));
+      sendJson(res, 200, { pruned: summaries });
       return;
     }
 
@@ -1391,7 +1662,7 @@ export function startApp(options: AppOptions): {
       return;
     }
 
-    const route = findWebhook(path);
+    const route = webhookRoute;
     if (!route) {
       sendJson(res, 404, { error: "not found", path });
       return;
@@ -1410,6 +1681,27 @@ export function startApp(options: AppOptions): {
       return;
     }
 
+    if (route.trigger.type === "webhook" && route.trigger.secret) {
+      const secret =
+        routeEnv.store.getSecrets(route.env)[route.trigger.secret] ??
+        process.env[route.trigger.secret];
+      const signatureHeader = req.headers["x-flowkit-signature"] ?? req.headers["x-hub-signature-256"];
+      const signature = typeof signatureHeader === "string" ? signatureHeader : undefined;
+      if (!secret || !verifyWebhookSignature(secret, raw, signature)) {
+        sendJson(res, 401, { error: "invalid webhook signature" });
+        return;
+      }
+    }
+
+    const key = idempotencyKey(req.headers, null);
+    if (key) {
+      const existing = routeEnv.store.getIdempotentRun(route.env, route.workflow.name, key);
+      if (existing) {
+        sendJson(res, 202, { accepted: true, runId: existing, deduplicated: true });
+        return;
+      }
+    }
+
     const event: Event = {
       id: newEventId(),
       type: "webhook",
@@ -1420,14 +1712,9 @@ export function startApp(options: AppOptions): {
       method,
     };
 
-    const queued = dispatch(routeEnv.store, route.workflow, event, {
-      env: route.env,
-      emit: emitter(route.env),
-    });
-    if (!queued) {
-      sendJson(res, 503, { error: "queue_full", workflow: route.workflow.name });
-      return;
-    }
+    const queued = enqueueRun(res, routeEnv, route.workflow, event);
+    if (!queued) return;
+    if (key) routeEnv.store.saveIdempotency(route.env, route.workflow.name, key, queued.runId);
 
     if (!route.workflow.syncResponse) {
       queued.done.catch(() => undefined);
@@ -1469,6 +1756,7 @@ export function startApp(options: AppOptions): {
       "cache-control": "no-cache, no-transform",
       connection: "keep-alive",
     });
+    sseConnections += 1;
     const after = Number(url.searchParams.get("after") ?? 0);
     let lastLog = Number.isFinite(after) && after > 0 ? after : 0;
     let closed = false;
@@ -1482,6 +1770,7 @@ export function startApp(options: AppOptions): {
       if (status && status !== "running" && status !== "suspended") {
         res.write(`event: end\ndata: ${JSON.stringify({ status })}\n\n`);
         closed = true;
+        sseConnections = Math.max(0, sseConnections - 1);
         clearInterval(timer);
         res.end();
       }
@@ -1489,7 +1778,9 @@ export function startApp(options: AppOptions): {
     const timer = setInterval(send, 700);
     send();
     req.on("close", () => {
+      if (closed) return;
       closed = true;
+      sseConnections = Math.max(0, sseConnections - 1);
       clearInterval(timer);
     });
   }
@@ -1513,12 +1804,31 @@ export function startApp(options: AppOptions): {
   };
 }
 
+function idempotencyKey(
+  headers: IncomingMessage["headers"],
+  body: Record<string, unknown> | null
+): string | undefined {
+  const header = headers["idempotency-key"] ?? headers["x-idempotency-key"];
+  const raw =
+    typeof header === "string"
+      ? header
+      : Array.isArray(header)
+        ? header[0]
+        : typeof body?.idempotencyKey === "string"
+          ? body.idempotencyKey
+          : undefined;
+  const key = raw?.trim();
+  if (!key) return undefined;
+  if (key.length > 200) return undefined;
+  return key;
+}
+
 function triggerKey(trigger: Trigger): string {
   switch (trigger.type) {
     case "webhook":
       return `webhook:${trigger.method ?? "ANY"} ${trigger.path}`;
     case "cron":
-      return `cron:${trigger.schedule}`;
+      return `cron:${trigger.schedule}:${trigger.timezone ?? ""}`;
     case "manual":
       return "manual";
     case "poll":
@@ -1599,6 +1909,21 @@ function flattenHeaders(req: IncomingMessage): Record<string, string> {
   return headers;
 }
 
+function sendHtml(res: ServerResponse, status: number, html: string): void {
+  res.writeHead(status, {
+    "content-type": "text/html; charset=utf-8",
+    "cache-control": "no-store",
+    "x-frame-options": "DENY",
+    "x-content-type-options": "nosniff",
+  });
+  res.end(html);
+}
+
+function redirect(res: ServerResponse, location: string): void {
+  res.writeHead(303, { location, "cache-control": "no-store" });
+  res.end();
+}
+
 function sendJson(
   res: ServerResponse,
   status: number,
@@ -1629,7 +1954,9 @@ function openApiDocument(): Record<string, unknown> {
     "/api/workflows/{name}/run": ["post"],
     "/api/workflows/{name}/deploy": ["post"],
     "/api/workflows/{name}/versions": ["get"],
+    "/api/workflows/{name}/diff": ["get"],
     "/api/workflows/{name}/rollback": ["post"],
+    "/api/workflows/{name}/trigger": ["post"],
     "/api/workflows/{name}/export": ["get"],
     "/api/workflows/{name}/duplicate": ["post"],
     "/api/workflows/{name}/steps": ["post"],
@@ -1650,8 +1977,12 @@ function openApiDocument(): Record<string, unknown> {
     "/api/kv": ["get", "put", "delete"],
     "/api/kv/import": ["post"],
     "/api/secrets": ["get", "put"],
+    "/api/secrets/copy": ["post"],
     "/api/secrets/{name}": ["delete"],
     "/api/settings": ["get", "put"],
+    "/api/maintenance/prune": ["post"],
+    "/api/queues": ["get"],
+    "/api/triggers/preview": ["post"],
     "/api/backup": ["get"],
     "/metrics": ["get"]
   };
@@ -1659,7 +1990,7 @@ function openApiDocument(): Record<string, unknown> {
     openapi: "3.1.0",
     info: {
       title: "flowkit",
-      version: "0.2.0",
+      version: "0.3.0",
       description:
         "Self-hosted automation runtime. Pass ?env=development|production on every API call.",
     },
