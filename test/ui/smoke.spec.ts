@@ -108,6 +108,21 @@ test("cron trigger editor previews the next runs", async ({ page }) => {
   await expect(page.locator(".toast", { hasText: "Triggers saved" })).toBeVisible();
 });
 
+test("secrets page adds a secret and no longer offers copying", async ({ page }) => {
+  await page.goto("/#/secrets");
+  await expect(page.getByTestId("add-secret")).toBeVisible();
+  await expect(page.getByTestId("copy-secrets")).toHaveCount(0);
+  await expect(page.locator("button", { hasText: /^Copy to / })).toHaveCount(0);
+
+  await page.getByTestId("add-secret").click();
+  await page.locator("#secret-name").fill("UI_TOKEN");
+  await page.locator("#secret-value").fill("ui-secret-value");
+  await page.locator("#dlg-foot button", { hasText: "Save" }).click();
+  await expect(page.locator(".toast", { hasText: "Secret saved" })).toBeVisible();
+  await expect(page.locator("tr", { hasText: "UI_TOKEN" })).toBeVisible();
+  await expect(page.locator("body")).not.toContainText("ui-secret-value");
+});
+
 test("retention settings can be saved from the UI", async ({ page }) => {
   await page.goto("/#/settings");
   await page.locator("#set-retention").fill("7");
