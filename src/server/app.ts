@@ -1521,24 +1521,7 @@ export function startApp(options: AppOptions): {
     }
 
     if (path === "/api/secrets" && method === "GET") {
-      sendJson(res, 200, env.store.listSecrets(env.name));
-      return;
-    }
-
-    if (path === "/api/secrets/copy" && method === "POST") {
-      const body = await readJson(req);
-      const from = typeof body?.from === "string" ? body.from : env.name;
-      const to = typeof body?.to === "string" ? body.to : from === "development" ? "production" : "development";
-      if (!isEnvName(from) || !isEnvName(to)) {
-        sendJson(res, 400, { error: `from/to must be one of ${ENVIRONMENTS.join(", ")}` });
-        return;
-      }
-      if (from === to) {
-        sendJson(res, 400, { error: "from and to must differ" });
-        return;
-      }
-      const copied = options.envs[from].store.copySecrets(from, to, body?.overwrite === true);
-      sendJson(res, 200, { ok: true, copied, from, to });
+      sendJson(res, 200, env.store.listSecrets());
       return;
     }
 
@@ -1553,14 +1536,14 @@ export function startApp(options: AppOptions): {
         sendJson(res, 400, { error: "value is required" });
         return;
       }
-      env.store.setSecret(env.name, name, body.value);
+      env.store.setSecret(name, body.value);
       sendJson(res, 200, { ok: true, name, env: env.name });
       return;
     }
 
     const secretMatch = path.match(/^\/api\/secrets\/([^/]+)$/);
     if (secretMatch && method === "DELETE") {
-      env.store.deleteSecret(env.name, decodeURIComponent(secretMatch[1]));
+      env.store.deleteSecret(decodeURIComponent(secretMatch[1]));
       sendJson(res, 200, { ok: true });
       return;
     }
@@ -1683,7 +1666,7 @@ export function startApp(options: AppOptions): {
 
     if (route.trigger.type === "webhook" && route.trigger.secret) {
       const secret =
-        routeEnv.store.getSecrets(route.env)[route.trigger.secret] ??
+        routeEnv.store.getSecrets()[route.trigger.secret] ??
         process.env[route.trigger.secret];
       const signatureHeader = req.headers["x-flowkit-signature"] ?? req.headers["x-hub-signature-256"];
       const signature = typeof signatureHeader === "string" ? signatureHeader : undefined;
@@ -1977,7 +1960,6 @@ function openApiDocument(): Record<string, unknown> {
     "/api/kv": ["get", "put", "delete"],
     "/api/kv/import": ["post"],
     "/api/secrets": ["get", "put"],
-    "/api/secrets/copy": ["post"],
     "/api/secrets/{name}": ["delete"],
     "/api/settings": ["get", "put"],
     "/api/maintenance/prune": ["post"],

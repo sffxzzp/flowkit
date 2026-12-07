@@ -1968,8 +1968,7 @@
   async function renderSecrets() {
     const secrets = await api("/api/secrets");
     const actions = topbarTitle("Secrets", `Workspace · ${state.env}`);
-    const otherEnv = state.env === "development" ? "production" : "development";
-    actions.innerHTML = `<button class="btn" id="secret-copy" data-testid="copy-secrets">Copy to ${otherEnv}</button><button class="btn primary" id="secret-add" data-testid="add-secret">+ Add secret</button>`;
+    actions.innerHTML = `<button class="btn primary" id="secret-add" data-testid="add-secret">+ Add secret</button>`;
     view.innerHTML = `
       <div class="banner info" style="margin-bottom:12px">Secrets are scoped to <strong>${h(state.env)}</strong> and available to code as <code>$.secret("NAME")</code> or <code>process.env.NAME</code>. Values are never returned to the browser.</div>
       <div class="card">
@@ -1990,16 +1989,6 @@
         </table></div>
       </div>`;
     document.getElementById("secret-add").addEventListener("click", () => openSecretDialog(null));
-    document.getElementById("secret-copy").addEventListener("click", async () => {
-      if (!(await confirmDialog("Copy secrets", `Copy ${state.env} secrets into ${otherEnv}? Existing values are kept.`, "Copy"))) return;
-      try {
-        const result = await api("/api/secrets/copy", "POST", { from: state.env, to: otherEnv });
-        toast(`Copied ${result.copied} secret(s) to ${otherEnv}`);
-        await renderSecrets();
-      } catch (err) {
-        toast(err.message, "err");
-      }
-    });
     view.querySelectorAll("[data-secret-edit]").forEach((button) => {
       button.addEventListener("click", () => openSecretDialog(button.dataset.secretEdit));
     });

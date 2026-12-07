@@ -247,7 +247,7 @@ test("registered secrets stay scoped to their environment", async () => {
     method: "PUT",
     body: JSON.stringify({ name: "SCOPED_TOKEN", value: "development-only-value" }),
   });
-  assert.equal(entities.production.store.getSecrets("production").SCOPED_TOKEN, undefined);
+  assert.equal(entities.production.store.getSecrets().SCOPED_TOKEN, undefined);
 
   const deployed = await call("/api/workflows/scoped/deploy?env=development", {
     method: "POST",
@@ -465,7 +465,7 @@ test("retention prunes old finished runs but keeps running ones and the deployed
   assert.ok(versions.some((version) => version.deployed), "the active version must be kept");
 });
 
-test("legacy global secrets migrate into both environments", () => {
+test("legacy global secrets survive the single-file schema", () => {
   const file = join(root, "legacy.db");
   const legacy = new DatabaseSync(file);
   legacy.exec(
@@ -480,10 +480,53 @@ test("legacy global secrets migrate into both environments", () => {
 
   const store = new Store(file);
   try {
-    assert.equal(store.getSecrets("development").LEGACY_TOKEN, "legacy-value");
-    assert.equal(store.getSecrets("production").LEGACY_TOKEN, "legacy-value");
+    assert.deepEqual(store.getSecrets(), { LEGACY_TOKEN: "legacy-value" });
   } finally {
     store.close();
+  }
+});
+
+test("scoped secret rows collapse to one value per name", () => {
+  const file = join(root, "scoped-secrets.db");
+  const scoped = new DatabaseSync(file);
+  scoped.exec(`
+    CREATE TABLE secrets (
+      env TEXT NOT NULL,
+      name TEXT NOT NULL,
+      value TEXT NOT NULL,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (env, name)
+    );
+    INSERT INTO secrets VALUES ('development', 'TOKEN', 'dev-value', '2026-01-01T00:00:00.000Z');
+    INSERT INTO secrets VALUES ('production', 'TOKEN', 'prod-value', '2026-01-02T00:00:00.000Z');
+  `);
+  scoped.close();
+
+  const store = new Store(file);
+  try {
+    assert.deepEqual(store.getSecrets(), { TOKEN: "dev-value" });
+  } finally {
+    store.close();
+  }
+});
+
+test("copying secrets writes into the target store", () => {
+  const source = new Store(join(root, "copy-source.db"));
+  const target = new Store(join(root, "copy-target.db"));
+  try {
+    source.setSecret("API_TOKEN", "source-value");
+    source.setSecret("SHARED", "from-source");
+    target.setSecret("SHARED", "from-target");
+
+    assert.equal(target.importSecrets(source.getSecrets()), 1);
+    assert.deepEqual(target.getSecrets(), { API_TOKEN: "source-value", SHARED: "from-target" });
+    assert.deepEqual(source.getSecrets(), { API_TOKEN: "source-value", SHARED: "from-source" });
+
+    assert.equal(target.importSecrets(source.getSecrets(), true), 2);
+    assert.deepEqual(target.getSecrets(), { API_TOKEN: "source-value", SHARED: "from-source" });
+  } finally {
+    source.close();
+    target.close();
   }
 });
 

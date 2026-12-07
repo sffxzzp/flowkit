@@ -121,11 +121,9 @@ CREATE TABLE IF NOT EXISTS data_stores (
 );
 
 CREATE TABLE IF NOT EXISTS secrets (
-  env TEXT NOT NULL,
-  name TEXT NOT NULL,
+  name TEXT PRIMARY KEY,
   value TEXT NOT NULL,
-  updated_at TEXT NOT NULL,
-  PRIMARY KEY (env, name)
+  updated_at TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS idempotency_keys (
@@ -347,26 +345,24 @@ export class Store {
       this.db.exec("ALTER TABLE events ADD COLUMN name TEXT");
     }
 
-    // Secrets used to be global. Copy the existing rows into both environments
-    // so nothing breaks, then keep future edits isolated per environment.
+    // Secrets are scoped by database file. One build added an env column on top
+    // of that, so copies landed back in the source file. Collapse those rows to
+    // one per name; inserting in env order (development first) keeps the value
+    // this file belongs to, which is also where legacy rows were moved.
     const secretColumns = this.db.prepare("PRAGMA table_info(secrets)").all() as unknown as {
       name: string;
     }[];
-    if (secretColumns.length > 0 && !secretColumns.some((column) => column.name === "env")) {
+    if (secretColumns.some((column) => column.name === "env")) {
       this.db.exec(`
-        ALTER TABLE secrets RENAME TO secrets_legacy;
+        ALTER TABLE secrets RENAME TO secrets_scoped;
         CREATE TABLE secrets (
-          env TEXT NOT NULL,
-          name TEXT NOT NULL,
+          name TEXT PRIMARY KEY,
           value TEXT NOT NULL,
-          updated_at TEXT NOT NULL,
-          PRIMARY KEY (env, name)
+          updated_at TEXT NOT NULL
         );
-        INSERT INTO secrets (env, name, value, updated_at)
-          SELECT 'development', name, value, updated_at FROM secrets_legacy;
-        INSERT INTO secrets (env, name, value, updated_at)
-          SELECT 'production', name, value, updated_at FROM secrets_legacy;
-        DROP TABLE secrets_legacy;
+        INSERT OR IGNORE INTO secrets (name, value, updated_at)
+          SELECT name, value, updated_at FROM secrets_scoped ORDER BY env;
+        DROP TABLE secrets_scoped;
       `);
     }
   }
@@ -1262,46 +1258,42 @@ export class Store {
 
   /* ----------------------------------------------------------------- secrets */
 
-  listSecrets(env: string): { name: string; updatedAt: string }[] {
+  listSecrets(): { name: string; updatedAt: string }[] {
     return this.db
-      .prepare("SELECT name, updated_at AS updatedAt FROM secrets WHERE env = ? ORDER BY name")
-      .all(env) as unknown as { name: string; updatedAt: string }[];
+      .prepare("SELECT name, updated_at AS updatedAt FROM secrets ORDER BY name")
+      .all() as unknown as { name: string; updatedAt: string }[];
   }
 
-  getSecrets(env: string): Record<string, string> {
-    const rows = this.db
-      .prepare("SELECT name, value FROM secrets WHERE env = ?")
-      .all(env) as unknown as { name: string; value: string }[];
+  getSecrets(): Record<string, string> {
+    const rows = this.db.prepare("SELECT name, value FROM secrets").all() as unknown as {
+      name: string;
+      value: string;
+    }[];
     const result: Record<string, string> = {};
     for (const row of rows) result[row.name] = row.value;
     return result;
   }
 
-  setSecret(env: string, name: string, value: string): void {
+  setSecret(name: string, value: string): void {
     this.db
       .prepare(
-        `INSERT INTO secrets (env, name, value, updated_at) VALUES (?, ?, ?, ?)
-         ON CONFLICT(env, name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
+        `INSERT INTO secrets (name, value, updated_at) VALUES (?, ?, ?)
+         ON CONFLICT(name) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at`
       )
-      .run(env, name, value, nowIso());
+      .run(name, value, nowIso());
   }
 
-  deleteSecret(env: string, name: string): void {
-    this.db.prepare("DELETE FROM secrets WHERE env = ? AND name = ?").run(env, name);
+  deleteSecret(name: string): void {
+    this.db.prepare("DELETE FROM secrets WHERE name = ?").run(name);
   }
 
-  /** Copy secrets into another environment; existing values are kept unless overwritten. */
-  copySecrets(from: string, to: string, overwrite = false): number {
-    const rows = this.db
-      .prepare("SELECT name, value FROM secrets WHERE env = ?")
-      .all(from) as unknown as { name: string; value: string }[];
+  /** Write secrets into this store, keeping existing values unless overwritten. */
+  importSecrets(secrets: Record<string, string>, overwrite = false): number {
+    const existing = this.getSecrets();
     let copied = 0;
-    for (const row of rows) {
-      const exists = this.db
-        .prepare("SELECT name FROM secrets WHERE env = ? AND name = ?")
-        .get(to, row.name);
-      if (exists && !overwrite) continue;
-      this.setSecret(to, row.name, row.value);
+    for (const [name, value] of Object.entries(secrets)) {
+      if (!overwrite && existing[name] !== undefined) continue;
+      this.setSecret(name, value);
       copied += 1;
     }
     return copied;

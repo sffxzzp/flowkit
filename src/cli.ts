@@ -406,7 +406,7 @@ async function commandSecrets(args: string[]): Promise<void> {
   const env = await openRuntime(envArg(args));
   try {
     if (action === "list") {
-      const secrets = env.store.listSecrets(env.name);
+      const secrets = env.store.listSecrets();
       if (secrets.length === 0) console.log("no secrets");
       for (const secret of secrets) console.log(`${secret.name}  (updated ${secret.updatedAt})`);
       return;
@@ -419,7 +419,7 @@ async function commandSecrets(args: string[]): Promise<void> {
         process.exitCode = 1;
         return;
       }
-      env.store.setSecret(env.name, name, value);
+      env.store.setSecret(name, value);
       console.log(`set ${name} in ${env.name}`);
       return;
     }
@@ -430,8 +430,29 @@ async function commandSecrets(args: string[]): Promise<void> {
         process.exitCode = 1;
         return;
       }
-      env.store.deleteSecret(env.name, name);
+      env.store.deleteSecret(name);
       console.log(`deleted ${name} from ${env.name}`);
+      return;
+    }
+    if (action === "copy") {
+      const to = flagValue(args, "--to");
+      if (!to || !isEnvName(to) || to === env.name) {
+        console.error("usage: secrets copy --to development|production [--overwrite] [--env name]");
+        process.exitCode = 1;
+        return;
+      }
+      // Each environment is its own database, so copy by writing into the
+      // target store rather than re-labelling rows in the source file.
+      const target = openEnvironment(to);
+      try {
+        const copied = target.store.importSecrets(
+          env.store.getSecrets(),
+          args.includes("--overwrite")
+        );
+        console.log(`copied ${copied} secret(s) ${env.name} → ${to}`);
+      } finally {
+        target.store.close();
+      }
       return;
     }
     console.error(`unknown secrets action "${action}"`);
@@ -647,7 +668,7 @@ usage:
   flowkit rollback <workflow> <version>
   flowkit trigger <workflow> [--payload '<json>'] [--env name] [--url http://host:3000]
   flowkit export <workflow> [--env name]
-  flowkit secrets [list|set NAME VALUE|delete NAME] [--env name]
+  flowkit secrets [list|set NAME VALUE|delete NAME|copy --to env] [--env name]
   flowkit backup [path] [--env name]
   flowkit restore <backup.db> [--env name]
 

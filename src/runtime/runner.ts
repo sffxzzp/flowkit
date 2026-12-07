@@ -119,7 +119,7 @@ export async function execute(
   const deadline = started + timeoutMs;
   const checkpoints = options.resume ? store.completedSteps(id) : new Map<string, unknown>();
   const envName = options.env;
-  const secrets = store.getSecrets(envName);
+  const secrets = store.getSecrets();
   const secretValues = Object.values(secrets)
     .filter((value) => value.length >= 4)
     .sort((a, b) => b.length - a.length);
