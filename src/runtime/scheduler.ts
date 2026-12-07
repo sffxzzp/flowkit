@@ -1,0 +1,246 @@
+import { createHash } from "node:crypto";
+import { Cron } from "croner";
+import type { Event, PollTrigger, Workflow } from "../sdk/types.ts";
+import { dispatch, newEventId } from "./dispatch.ts";
+import type { Store } from "./store.ts";
+
+export interface SchedulerOptions {
+  env: string;
+  store: Store;
+  workflows: Workflow[];
+  emit?: (name: string, payload: unknown) => string[];
+  /** Set false to run only the suspension loop (development environment). */
+  dispatchTriggers?: boolean;
+  log?: (message: string) => void;
+}
+
+export interface SchedulerHandle {
+  stop: () => void;
+  reload: (workflows: Workflow[]) => void;
+}
+
+const POLL_STATE_NAMESPACE = "_sources";
+
+/**
+ * Runs cron triggers, HTTP poll sources and due suspensions. Only the
+ * production environment is scheduled by default; the development environment
+ * is driven manually from the builder.
+ */
+export function startScheduler(options: SchedulerOptions): SchedulerHandle {
+  const log = options.log ?? ((message: string) => console.log(message));
+  let workflows = options.workflows;
+  const jobs: Cron[] = [];
+  const timers: NodeJS.Timeout[] = [];
+  let stopped = false;
+
+  function stopJobs(): void {
+    for (const job of jobs.splice(0)) job.stop();
+    for (const timer of timers.splice(0)) clearInterval(timer);
+  }
+
+  function build(): void {
+    stopJobs();
+    if (options.dispatchTriggers === false) return;
+    for (const workflow of workflows) {
+      for (const trigger of workflow.triggers) {
+        if (trigger.type === "cron") {
+          const job = new Cron(
+            trigger.schedule,
+            { timezone: trigger.timezone, protect: true },
+            () => {
+              const event: Event = {
+                id: newEventId(),
+                type: "cron",
+                at: new Date().toISOString(),
+                payload: { schedule: trigger.schedule },
+                headers: {},
+                query: {},
+              };
+              const run = dispatch(options.store, workflow, event, {
+                env: options.env,
+                emit: options.emit,
+              });
+              if (!run) {
+                log(`[cron] ${workflow.name}: queue full, event dropped`);
+                return;
+              }
+              log(`[cron] ${workflow.name}: started ${run.runId}`);
+              run.done
+                .then((result) =>
+                  log(`[cron] ${workflow.name}: ${result.id} ${result.status} (${result.durationMs}ms)`)
+                )
+                .catch((err: unknown) => log(`[cron] ${workflow.name}: ${String(err)}`));
+            }
+          );
+          jobs.push(job);
+          const next = job.nextRun();
+          log(
+            `[cron] ${workflow.name}: "${trigger.schedule}"${trigger.timezone ? ` (${trigger.timezone})` : ""}, next ${
+              next ? next.toISOString() : "never"
+            }`
+          );
+        } else if (trigger.type === "poll") {
+          const interval = Math.max(10, trigger.interval || 60) * 1000;
+          const timer = setInterval(() => {
+            void pollOnce(workflow, trigger).catch((err: unknown) =>
+              log(`[poll] ${workflow.name}: ${err instanceof Error ? err.message : String(err)}`)
+            );
+          }, interval);
+          timers.push(timer);
+          void pollOnce(workflow, trigger).catch(() => undefined);
+          log(
+            `[poll] ${workflow.name}: ${trigger.method ?? "GET"} ${trigger.url} every ${interval / 1000}s`
+          );
+        }
+      }
+    }
+  }
+
+  async function pollOnce(workflow: Workflow, trigger: PollTrigger): Promise<void> {
+    if (stopped) return;
+    const url = trigger.url;
+    if (!/^https?:\/\//.test(url)) {
+      log(`[poll] ${workflow.name}: invalid url ${url}`);
+      return;
+    }
+    const response = await fetch(url, {
+      method: trigger.method ?? "GET",
+      headers: { accept: "application/json", ...(trigger.headers ?? {}) },
+      body: trigger.body === undefined ? undefined : JSON.stringify(trigger.body),
+      signal: AbortSignal.timeout(30_000),
+    });
+    if (!response.ok) {
+      log(`[poll] ${workflow.name}: ${url} returned ${response.status}`);
+      return;
+    }
+    const body = (await response.json()) as unknown;
+    const list = trigger.path ? getPath(body, trigger.path) : body;
+    const items = Array.isArray(list) ? list : list === undefined || list === null ? [] : [list];
+
+    const key = pollKey(workflow, trigger);
+    const state =
+      (options.store.getKV(POLL_STATE_NAMESPACE, key) as
+        | { primed?: boolean; seen?: string[] }
+        | undefined) ?? {};
+    const seen = new Set<string>(state.seen ?? []);
+    const ids = items.map((item) => itemId(item, trigger.idField));
+    const fresh = items.filter((_item, index) => !seen.has(ids[index]));
+
+    if (!state.primed) {
+      options.store.setKV(POLL_STATE_NAMESPACE, key, {
+        primed: true,
+        seen: ids.slice(-1000),
+      });
+      log(`[poll] ${workflow.name}: primed with ${ids.length} existing item(s)`);
+      return;
+    }
+
+    for (const id of ids) seen.add(id);
+    options.store.setKV(POLL_STATE_NAMESPACE, key, {
+      primed: true,
+      seen: [...seen].slice(-1000),
+    });
+
+    const capped = fresh.slice(0, 50);
+    if (fresh.length > capped.length) {
+      log(`[poll] ${workflow.name}: ${fresh.length - capped.length} item(s) over the 50/run cap`);
+    }
+    for (const item of capped) {
+      const event: Event = {
+        id: newEventId(),
+        type: "poll",
+        at: new Date().toISOString(),
+        payload: item,
+        headers: {},
+        query: {},
+        name: trigger.name,
+      };
+      const run = dispatch(options.store, workflow, event, {
+        env: options.env,
+        emit: options.emit,
+      });
+      if (!run) {
+        log(`[poll] ${workflow.name}: queue full, event dropped`);
+        return;
+      }
+      log(`[poll] ${workflow.name}: new item → ${run.runId}`);
+    }
+  }
+
+  function resumeDue(): void {
+    if (stopped) return;
+    for (const suspension of options.store.dueSuspensions()) {
+      if (options.store.getRunStatus(suspension.runId) !== "suspended") continue;
+      const workflow = workflows.find((candidate) => candidate.name === suspension.workflow);
+      if (!workflow) continue;
+      const detail = options.store.getRun(suspension.runId);
+      if (!detail) continue;
+      let event: Event;
+      try {
+        event = JSON.parse(detail.run.event ?? "null") as Event;
+      } catch {
+        continue;
+      }
+      if (!event) continue;
+      const run = dispatch(options.store, workflow, event, {
+        env: options.env,
+        runId: suspension.runId,
+        resume: true,
+        emit: options.emit,
+      });
+      if (run) log(`[resume] ${suspension.runId} (${workflow.name}) after delay`);
+    }
+  }
+
+  build();
+  const resumeTimer = setInterval(resumeDue, 15_000);
+  timers.push(resumeTimer);
+
+  return {
+    stop() {
+      stopped = true;
+      stopJobs();
+    },
+    reload(next: Workflow[]) {
+      workflows = next;
+      if (!stopped) build();
+    },
+  };
+}
+
+function pollKey(workflow: Workflow, trigger: PollTrigger): string {
+  const hash = createHash("sha1")
+    .update(`${workflow.name}|${trigger.url}|${trigger.method ?? "GET"}|${trigger.path ?? ""}`)
+    .digest("hex")
+    .slice(0, 16);
+  return `poll:${workflow.name}:${hash}`;
+}
+
+function itemId(item: unknown, field?: string): string {
+  const value = field ? getPath(item, field) : undefined;
+  if (value !== undefined && value !== null) return String(value);
+  return createHash("sha1").update(stableJson(item)).digest("hex");
+}
+
+function stableJson(value: unknown): string {
+  try {
+    return JSON.stringify(value) ?? "null";
+  } catch {
+    return String(value);
+  }
+}
+
+function getPath(value: unknown, path: string): unknown {
+  let current = value;
+  for (const part of path.split(".").filter(Boolean)) {
+    if (Array.isArray(current)) {
+      const index = Number(part);
+      if (!Number.isInteger(index)) return undefined;
+      current = current[index];
+      continue;
+    }
+    if (current === null || typeof current !== "object") return undefined;
+    current = (current as Record<string, unknown>)[part];
+  }
+  return current;
+}

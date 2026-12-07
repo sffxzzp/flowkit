@@ -1,0 +1,207 @@
+export interface WebhookTrigger {
+  type: "webhook";
+  /** Path to mount. Without a leading slash it is mounted under /hooks/. */
+  path: string;
+  method?: string;
+}
+
+export interface CronTrigger {
+  type: "cron";
+  /** Standard 5-field cron expression, e.g. "0 8 * * *". */
+  schedule: string;
+  timezone?: string;
+}
+
+export interface ManualTrigger {
+  type: "manual";
+  name?: string;
+}
+
+/**
+ * Poll an HTTP endpoint on an interval and emit one event per new item.
+ * `path` is a dot path to the array in the response (default: the body itself).
+ * `idField` is the field used to dedupe items (default: a JSON hash).
+ */
+export interface PollTrigger {
+  type: "poll";
+  url: string;
+  /** Seconds between polls. Minimum 10. */
+  interval: number;
+  path?: string;
+  idField?: string;
+  method?: string;
+  headers?: Record<string, string>;
+  body?: unknown;
+  name?: string;
+}
+
+/** A workflow can emit a named event, which triggers workflows listening for it. */
+export interface EventTrigger {
+  type: "event";
+  name: string;
+}
+
+export type Trigger = WebhookTrigger | CronTrigger | ManualTrigger | PollTrigger | EventTrigger;
+
+export type EventType = "webhook" | "cron" | "manual" | "poll" | "event";
+
+export interface Event {
+  id: string;
+  type: EventType;
+  at: string;
+  payload: unknown;
+  headers: Record<string, string>;
+  query: Record<string, string>;
+  method?: string;
+  /** Set for event triggers: the emitted event name. */
+  name?: string;
+}
+
+export interface HttpResponse {
+  status?: number;
+  headers?: Record<string, string>;
+  body?: unknown;
+}
+
+export interface KVStore {
+  get<T = unknown>(key: string): T | undefined;
+  set(key: string, value: unknown): void;
+  delete(key: string): void;
+  keys(): string[];
+}
+
+export interface Dollar {
+  runId: string;
+  workflow: string;
+  /** Attach a named value to the run, readable in the UI/history. */
+  export(key: string, value: unknown): void;
+  /** Send the HTTP response for webhook-triggered, syncResponse workflows. */
+  respond(res: HttpResponse): void;
+  flow: { exit(reason?: string): never };
+  /** Read a secret from the environment, failing loudly when unset. */
+  secret(name: string): string;
+  /** Small persistent key/value store, scoped per workflow. */
+  store: KVStore;
+  /** Trigger every workflow listening for `name` in this environment. Returns run ids. */
+  emit(name: string, payload?: unknown): string[];
+  log(message: string): void;
+  warn(message: string): void;
+  error(message: string): void;
+}
+
+export type CodeLanguage =
+  | "node"
+  | "python"
+  | "bash"
+  | "go"
+  | "js"
+  | "javascript"
+  | "ts"
+  | "typescript"
+  | "py"
+  | "sh"
+  | "shell"
+  | "golang";
+
+export interface CodeStepOptions extends StepOptions {
+  /** Step name shown in history. Default "code". */
+  name?: string;
+  language: CodeLanguage;
+  /** Inline source. Use `file` to point at a script on disk instead. */
+  code?: string;
+  /** Path to a script file, resolved from the working directory. */
+  file?: string;
+  /** Python only: PyPI packages to install (also read from # pipedream add-package). */
+  packages?: string[];
+  /** Extra environment variables for the child process. */
+  env?: Record<string, string>;
+}
+
+export interface StepOptions {
+  /** Extra attempts after the first failure. Default 0. */
+  retries?: number;
+  /** Base backoff; doubles per retry. Default 500ms. */
+  retryDelayMs?: number;
+  /** Per-attempt timeout. Defaults to the remaining workflow budget. */
+  timeoutMs?: number;
+  /** Keep going when this step fails. The step is recorded as failed. */
+  continueOnError?: boolean;
+  /** JavaScript expression evaluated against `steps`, `trigger` and `$`. False skips the step. */
+  condition?: string;
+}
+
+export interface StepApi {
+  /**
+   * Run one named step. Its return value is JSON-serialized, persisted, and
+   * exposed to later steps as `steps.<name>`.
+   */
+  run<T>(name: string, fn: (ctx: StepContext) => T | Promise<T>, opts?: StepOptions): Promise<T>;
+  /** Sleep, recorded as a step so long waits stay visible in history. */
+  delay(name: string, ms: number): Promise<void>;
+  /**
+   * Run a Pipedream-style code step in node, python, bash or go.
+   * Returns that step's exports, also available as `steps.<name>`.
+   */
+  code<T = Record<string, unknown>>(opts: CodeStepOptions): Promise<T>;
+}
+
+export interface StepContext {
+  event: Event;
+  /** Exports of steps that already finished in this run. */
+  steps: Readonly<Record<string, unknown>>;
+  $: Dollar;
+  step: StepApi;
+}
+
+/**
+ * A step declared up front, so the editor can draw and edit it without
+ * running the workflow. Steps run in order and their exports land in
+ * `steps.<name>`.
+ */
+export interface WorkflowStepDef {
+  name: string;
+  language: CodeLanguage;
+  /** Inline source. Use `file` to keep the source in its own file. */
+  code?: string;
+  /** Path to a script, resolved from the working directory. */
+  file?: string;
+  /** Python only: PyPI packages to install. */
+  packages?: string[];
+  env?: Record<string, string>;
+  retries?: number;
+  timeoutMs?: number;
+  /** JS expression. When false the step is skipped, not failed. */
+  condition?: string;
+  /** Continue with later steps when this step fails. */
+  continueOnError?: boolean;
+}
+
+export interface WorkflowConfig {
+  /** Unique, stable id (letters, digits, dashes, underscores). */
+  name: string;
+  description?: string;
+  triggers: Trigger[];
+  /** Max parallel runs for this workflow. Default 1 (serialized). */
+  concurrency?: number;
+  /** Events buffered while workers are busy before dropping. Default 100. */
+  maxQueue?: number;
+  /** Whole-run budget. Default 60000ms. */
+  timeoutMs?: number;
+  /** Wait for the run and forward $.respond() output instead of 202. */
+  syncResponse?: boolean;
+  /** Declarative steps: editable in the UI and drawn in the builder. */
+  steps?: WorkflowStepDef[];
+  /** Imperative body. Optional when `steps` is given. */
+  run?(ctx: StepContext): void | Promise<void>;
+}
+
+export interface Workflow extends WorkflowConfig {
+  /** Always present: synthesized from `steps` when the file has none. */
+  run(ctx: StepContext): void | Promise<void>;
+  /** Set by the registry: source file that defined the workflow. */
+  source?: string;
+  /** True when the workflow was declared with `steps: [...]` and is UI-editable. */
+  declarative?: boolean;
+  /** The steps as written in the file, before DB edits replaced `steps`. */
+  declaredSteps?: WorkflowStepDef[];
+}
