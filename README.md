@@ -1,0 +1,301 @@
+# flowkit
+
+Self-hosted automation runtime. Workflows are TypeScript files; triggers are
+webhooks, cron schedules, polls, events or the UI; each step is a code step in
+Node, Python, Bash or Go. Runs are persisted in SQLite, with a browser builder,
+run history, concurrency control, and separate `development` / `production`
+environments with versioned deploys and rollback.
+
+No external services: one Node process, two SQLite files under `.data/`.
+
+## Features
+
+- Workflows as code (`defineWorkflow`) or as declarative `steps: [...]` that the
+  builder can edit; edits live in SQLite and survive restarts.
+- Triggers: webhook (optional HMAC-SHA256 verification), cron with timezone and
+  catch-up, HTTP poll with dedupe, workflow-to-workflow events, manual runs.
+- Pipedream-style code steps in Node (`defineComponent`), Python (`pd` shim),
+  Bash (`$PIPEDREAM_STEPS` / `$PIPEDREAM_EXPORTS`) and Go (`pd.Steps`,
+  `pd.Export`); data flows forward as `steps.<name>`.
+- Retries with backoff, per-step and whole-run timeouts, conditions,
+  `continueOnError`, and durable delays: waits over 5s suspend the run and it
+  resumes after a restart.
+- Per-workflow concurrency, bounded queues, `Idempotency-Key` dedupe, run
+  cancellation, replay of runs and events.
+- `development` / `production` environments with deploy notes, version diffs and
+  rollback; production runs only what was deployed, never the file on disk.
+- Web UI for the builder, runs and logs, events, data stores, secrets and
+  settings; token auth optional via `FLOWKIT_TOKEN`.
+- Backup/restore, retention pruning, structured JSON logs, queue and metrics
+  endpoints.
+
+## Requirements
+
+- Node.js >= 23.6 (the runtime and CLI run `.ts` files directly).
+- Optional, per step language: `python3`, `bash`, and a Go toolchain.
+
+## Quick start
+
+```bash
+npm install
+npm run dev
+```
+
+Then open <http://127.0.0.1:3000/>. The first start creates
+`.data/development.db` and `.data/production.db` and prints the mounted webhook
+routes.
+
+`development` seeds declarative workflows from `workflows/` on first load;
+`production` starts empty until you deploy a workflow.
+
+## Writing a workflow
+
+A declarative workflow — the steps are editable in the UI and drawn in the
+builder:
+
+```ts
+// workflows/hello.ts
+import { defineWorkflow } from "../src/sdk/index.ts";
+
+export default defineWorkflow({
+  name: "hello",
+  description: "Greets whoever calls the webhook.",
+  triggers: [{ type: "webhook", path: "hello", method: "POST" }],
+  syncResponse: true,
+
+  steps: [
+    {
+      name: "greet",
+      language: "node",
+      code: `
+export default defineComponent({
+  async run({ steps, $ }) {
+    const name = steps.trigger.event?.name ?? "world";
+    $.export("greeting", "hello " + name);
+    return { greeting: "hello " + name };
+  },
+});
+`,
+    },
+  ],
+});
+```
+
+```bash
+curl -s -X POST localhost:3000/hooks/development/hello \
+  -H 'content-type: application/json' -d '{"name":"ada"}'
+```
+
+Or imperatively, when the flow is easier to express in TypeScript:
+
+```ts
+import { defineWorkflow } from "../src/sdk/index.ts";
+
+export default defineWorkflow({
+  name: "nightly",
+  triggers: [{ type: "cron", schedule: "0 8 * * *", timezone: "Asia/Shanghai" }],
+
+  async run({ event, step, $ }) {
+    const users = await step.run("fetch-users", async () => {
+      const res = await fetch("https://example.com/users");
+      return res.json();
+    });
+    await step.delay("cool-down", 2_000);
+    $.log(`woke at ${event.at} with ${users.length} users`);
+  },
+});
+```
+
+A step's return value is persisted and exposed to later steps as
+`steps.<name>`; `$.export()` adds named values to the same record. The trigger
+itself is available as `steps.trigger.event`, `steps.trigger.headers`,
+`steps.trigger.query` and `steps.trigger.context`. For webhook triggers
+`steps.trigger.event` has Pipedream's request shape (`body`, `headers`,
+`method`, `path`, `query`, `url`), with the parsed body also spread at the top
+level so `steps.trigger.event.name` keeps working.
+
+## Triggers
+
+| Type     | Fires when                          | Notes                                                          |
+| -------- | ----------------------------------- | -------------------------------------------------------------- |
+| `webhook`| An HTTP request hits its path       | Mounted under `/hooks/<env>/…`; optional `secret` verifies an `x-flowkit-signature: sha256=<hex>` (or `x-hub-signature-256`) body signature |
+| `cron`   | A 5-field schedule matches          | `timezone` supported; `catchUp: true` runs once for fires missed while down. Dispatched in `production` only |
+| `poll`   | An interval elapses                 | Polls a URL, emits one event per new item, dedupes on `idField`; minimum 10s |
+| `event`  | Another workflow calls `$.emit(name)`| Same environment only                                          |
+| `manual` | UI, CLI or API run                  | The default when no trigger is declared                        |
+
+Webhook requests accept an `Idempotency-Key` header (or `idempotencyKey` in the
+JSON body) to return the original run id instead of starting another run.
+
+## Step options
+
+Every step accepts:
+
+| Option            | Meaning                                                     |
+| ----------------- | ----------------------------------------------------------- |
+| `retries`         | Extra attempts after the first failure (default `0`)        |
+| `retryDelayMs`    | Base backoff, doubled per retry (default `500`)             |
+| `timeoutMs`       | Per-attempt timeout                                         |
+| `condition`       | JS expression over `steps` / `trigger` / `$`; false skips   |
+| `continueOnError` | Record the failure and keep going                           |
+| `packages`        | Python only: PyPI packages to install for the step          |
+| `env`             | Extra environment variables for the child process           |
+
+Workflow-level knobs: `concurrency` (parallel runs, default 1), `maxQueue`
+(buffered events before dropping, default 100), `timeoutMs` (whole run, default
+60000), `syncResponse` (wait and forward `$.respond()`).
+
+## The `$` helper
+
+| Member               | Purpose                                                       |
+| -------------------- | ------------------------------------------------------------- |
+| `$.runId`, `$.workflow` | Current run identifiers                                    |
+| `$.export(key, value)`  | Attach a named value readable by later steps and history   |
+| `$.respond(res)`        | Answer a `syncResponse` webhook                           |
+| `$.flow.exit(reason?)`  | Stop the run as `exited`                                  |
+| `$.secret(name)`        | Read a secret (environment store, then `process.env`)      |
+| `$.store`               | Persistent key/value store scoped to this workflow         |
+| `$.emit(name, payload)` | Trigger every workflow listening for the event             |
+| `$.log/warn/error`      | Step-attributed log lines                                  |
+
+## Pipedream compatibility
+
+Code steps follow Pipedream's conventions, so most steps migrate by pasting
+code and renaming the language. What works as in Pipedream:
+
+| Area    | Supported                                                                    |
+| ------- | ---------------------------------------------------------------------------- |
+| Node    | `export default defineComponent({ async run({ steps, $ }) })`, `return` → `steps.<name>.$return_value`, `$.export`, `$.respond`, `$.flow.exit`, `process.env`, automatic npm install |
+| Python  | `def handler(pd)`, `pd.steps`, returning a dict, `pd.export`, `pd.respond`, `pd.flow.exit`, `print` → logs, PyPI auto-install (incl. `# pipedream add-package`) |
+| Bash    | `$PIPEDREAM_STEPS` and `$PIPEDREAM_EXPORTS` with `key:json=<json>` lines      |
+| Go      | `func main()`, `pd.Steps`, `pd.Export`, `pd.Unmarshal` / `pd.MustUnmarshal`, `pd.StepsEnv` / `pd.ExportsEnv` |
+| Data    | `steps.trigger.event`, `steps.trigger.event.body` plus `headers`, `method`, `path`, `query`, `url` for HTTP triggers, `steps.trigger.context` (`id`, `ts`, `workflow_name`), `steps.<name>` |
+
+Known differences when porting a Pipedream workflow:
+
+- **HTTP trigger shape.** Pipedream wraps the request as
+  `steps.trigger.event.body` plus `headers`, `method`, `path`, `query`, `url`,
+  and that shape is available here too. `steps.trigger.event` additionally
+  spreads the parsed body at the top level, so code written against the earlier
+  shape (`steps.trigger.event.name`) keeps working. If the body itself has a
+  `body`, `headers`, `method`, `path`, `query` or `url` key, the Pipedream
+  field wins; read the original under `.body`.
+- **No `$.flow.delay` / `$.flow.suspend` / `$.flow.rerun`, no `$.context`.**
+  Use `step.delay(name, ms)` at the workflow level instead — waits over 5s
+  suspend the run and resume after a restart.
+- **No destinations or connected accounts.** `$.send.*`, `$.service`, app props
+  and `this.<app>.$auth` are unavailable; keep tokens in Secrets and call the
+  API with `fetch`. Sources/app triggers become webhook, poll or cron triggers.
+- **Node steps run as ESM in-process**, so `require()` is unavailable; use
+  `import`. Code runs in the server process, not a separate sandbox.
+- **Cron and poll triggers fire in `production` only**; `development` schedules
+  are listed but not dispatched.
+- **Python `pd.flow.exit()` exits immediately** instead of at the end of the
+  step. Go steps need a Go toolchain on `PATH` (or `FLOWKIT_GO`).
+
+## Environments, deploys and rollback
+
+`development` is where you edit and test. `production` only loads workflows that
+have a deployed version, so drafts cannot leak into it. Deploying snapshots the
+workflow's steps and metadata; the UI shows pending changes, version history
+diffs, and can roll back to any earlier version.
+
+```bash
+flowkit deploy api-sync --note "tighten retries"
+flowkit rollback api-sync 3
+```
+
+Cron and poll triggers are dispatched in `production` only; in `development`
+they are listed but not fired.
+
+## Secrets
+
+Secrets live per environment, in that environment's SQLite file, and are also
+read from `process.env` as a fallback. Manage them in the UI (Settings →
+Secrets), through the API, or:
+
+```bash
+flowkit secrets list
+flowkit secrets set SLACK_BOT_TOKEN xoxb-…
+flowkit secrets copy --to production --overwrite
+```
+
+Copying writes into the target environment's store; the source is untouched.
+
+## CLI
+
+```text
+flowkit dev                      UI + API + production scheduler + recovery
+flowkit list                     list workflows in both environments
+flowkit run <workflow> [--event '<json>'] [--file path] [--env name]
+flowkit resume [--env name]      resume runs interrupted by a crash
+flowkit logs [--workflow name] [--limit n] [--env name]
+flowkit show <runId> [--env name]
+flowkit events [--workflow name] [--env name]
+flowkit replay <runId|eventId> [--env name]
+flowkit deploy <workflow> [--note text] [--json]
+flowkit rollback <workflow> <version>
+flowkit trigger <workflow> [--payload '<json>'] [--env name] [--url http://host:3000]
+flowkit export <workflow> [--env name]
+flowkit secrets [list|set NAME VALUE|delete NAME|copy --to env] [--env name]
+flowkit backup [path] [--env name]
+flowkit restore <backup.db> [--env name]
+```
+
+## HTTP API and auth
+
+The API is JSON under `/api`, with `/api/health` always open (used by the
+Docker healthcheck). Set `FLOWKIT_TOKEN` to require auth, accepted as a bearer
+token, an `x-flowkit-token` header, or an HttpOnly session cookie from `/login`;
+cookie-authenticated writes are Origin-checked. Unset keeps the server open,
+which is only safe on localhost, since the UI can read secrets and download the
+database.
+
+## Docker
+
+```bash
+docker compose up -d --build
+```
+
+The image includes Node, Python, Bash, Go and common CLI tools, drops to the
+unprivileged `node` user, and stores state in the `/data` volume. Compose binds
+`127.0.0.1:3000:3000` on purpose — put your own reverse proxy and auth in front
+before exposing it.
+
+## Configuration
+
+| Variable                  | Default        | Purpose                                        |
+| ------------------------- | -------------- | ---------------------------------------------- |
+| `PORT` / `HOST`           | `3000` / `127.0.0.1` | UI/API listener                          |
+| `FLOWKIT_DATA_DIR`        | `.data`        | SQLite and run state                           |
+| `FLOWKIT_WORKFLOWS`       | `workflows`    | Workflow directory                             |
+| `FLOWKIT_ENV`             | `development`  | Default environment for CLI commands           |
+| `FLOWKIT_TOKEN`           | unset          | Require this token for the UI/API              |
+| `FLOWKIT_ACTOR`           | `local`        | Name recorded on deploys                       |
+| `FLOWKIT_MAX_ACTIVE_RUNS` | `0`            | Global cap on concurrent runs (0 = unlimited)  |
+| `FLOWKIT_LOG_FORMAT`      | `text`         | `text` or `json`                               |
+| `FLOWKIT_URL`             | unset          | Default server URL for `flowkit trigger`       |
+
+Secrets may also be supplied as ordinary environment variables; `.env` is
+loaded on start (see `.env.example`).
+
+## Development
+
+```bash
+npm run typecheck     # tsc --noEmit
+npm test              # node:test suites (runtime, CLI, features)
+npm run test:ui       # Playwright smoke tests against a fixture server
+npm run build:ui      # rebuild src/ui/vendor/codemirror.js from editor-src.js
+```
+
+## Layout
+
+```text
+src/cli.ts            CLI and the dev server entry point
+src/sdk/              defineWorkflow and the public types
+src/runtime/          store, runner, scheduler, queue, deploys, code steps
+src/server/           HTTP API, auth, webhook route mounting
+src/ui/               browser UI (plain JS + vendored CodeMirror bundle)
+workflows/            example workflows
+test/                 runtime, CLI, integration and Playwright suites
+```
