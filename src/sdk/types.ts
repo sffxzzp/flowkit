@@ -63,6 +63,10 @@ export interface Event {
   headers: Record<string, string>;
   query: Record<string, string>;
   method?: string;
+  /** Set for webhook triggers: the request path, `null` for other triggers. */
+  path?: string;
+  /** Set for webhook triggers: the absolute request URL. */
+  url?: string;
   /** Set for event triggers: the emitted event name. */
   name?: string;
 }

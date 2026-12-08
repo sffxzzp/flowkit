@@ -84,6 +84,30 @@ function errorMessage(err: unknown): string {
   }
 }
 
+/**
+ * The `steps.trigger.event` a code step sees. HTTP triggers get Pipedream's
+ * shape (`body`, `headers`, `method`, `path`, `query`, `url`) with the parsed
+ * body also spread at the top level, which keeps workflows written against the
+ * earlier "the event is the body" shape working.
+ */
+function codeEventFor(event: Event): unknown {
+  if (event.type !== "webhook") return event.payload;
+  const payload = event.payload;
+  const body =
+    payload !== null && typeof payload === "object" && !Array.isArray(payload)
+      ? (payload as Record<string, unknown>)
+      : {};
+  return {
+    ...body,
+    body: payload,
+    headers: event.headers,
+    method: event.method,
+    path: event.path,
+    query: event.query,
+    url: event.url,
+  };
+}
+
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   if (!Number.isFinite(ms) || ms <= 0) return promise;
   return new Promise<T>((resolve, reject) => {
@@ -318,10 +342,14 @@ export async function execute(
     return runStep<T>(name, async (ctx) => {
       const stepsForCode: Record<string, unknown> = {
         trigger: {
-          event: event.payload,
+          event: codeEventFor(event),
           context: {
             id: event.id,
+            // `ts` matches Pipedream's steps.trigger.context; keep `timestamp`
+            // for workflows written against the earlier shape.
+            ts: event.at,
             timestamp: event.at,
+            workflow_name: workflow.name,
             trigger_type: event.type,
             name: event.name,
             method: event.method,

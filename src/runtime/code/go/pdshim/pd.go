@@ -8,22 +8,42 @@ import (
 	"os"
 )
 
-// Steps holds the trigger event and the exports of every finished step.
-var Steps map[string]interface{}
+var (
+	// Steps holds the trigger event and the exports of every finished step.
+	Steps map[string]interface{}
+
+	// StepsEnv mirrors pipedream-go: the file holding previous step data.
+	StepsEnv = "PIPEDREAM_STEPS"
+
+	// ExportsEnv mirrors pipedream-go: the file exports are appended to.
+	ExportsEnv = "PIPEDREAM_EXPORTS"
+)
+
+// MustUnmarshal unmarshals the previous step data, panicking on error.
+func MustUnmarshal(in interface{}) {
+	if err := Unmarshal(in); err != nil {
+		panic(err)
+	}
+}
+
+// Unmarshal decodes the previous step data into in.
+func Unmarshal(in interface{}) error {
+	path := os.Getenv(StepsEnv)
+	if path == "" {
+		return nil
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	return json.Unmarshal(data, in)
+}
 
 var exports = map[string]interface{}{}
 var response map[string]interface{}
 
 func init() {
-	path := os.Getenv("PIPEDREAM_STEPS")
-	if path == "" {
-		return
-	}
-	data, err := os.ReadFile(path)
-	if err != nil {
-		return
-	}
-	_ = json.Unmarshal(data, &Steps)
+	_ = Unmarshal(&Steps)
 }
 
 // Export makes a value available to later steps.

@@ -1685,6 +1685,18 @@ export function startApp(options: AppOptions): {
       }
     }
 
+    const forwardedProto = req.headers["x-forwarded-proto"];
+    const protocol =
+      (typeof forwardedProto === "string" ? forwardedProto.split(",")[0].trim() : "") === "https" ||
+      "encrypted" in req.socket && Boolean(req.socket.encrypted)
+        ? "https"
+        : "http";
+    const forwardedHost = req.headers["x-forwarded-host"];
+    const host =
+      (typeof forwardedHost === "string" ? forwardedHost.split(",")[0].trim() : "") ||
+      req.headers.host ||
+      "localhost";
+
     const event: Event = {
       id: newEventId(),
       type: "webhook",
@@ -1693,6 +1705,8 @@ export function startApp(options: AppOptions): {
       headers: flattenHeaders(req),
       query: Object.fromEntries(url.searchParams),
       method,
+      path: url.pathname,
+      url: `${protocol}://${host}${url.pathname}${url.search}`,
     };
 
     const queued = enqueueRun(res, routeEnv, route.workflow, event);

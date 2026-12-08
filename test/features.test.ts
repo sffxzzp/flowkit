@@ -242,6 +242,35 @@ test("webhook triggers verify an HMAC signature when a secret is configured", as
   assert.equal(bad.status, 401);
 });
 
+test("webhook events expose Pipedream's body shape and keep the legacy shape", async () => {
+  const raw = JSON.stringify({ name: "pipedream" });
+  const signature = createHmac("sha256", "hook-value-123").update(raw).digest("hex");
+  const signed = await call("/hooks/development/echo?source=test", {
+    method: "POST",
+    auth: false,
+    headers: {
+      "x-flowkit-signature": `sha256=${signature}`,
+      "x-probe": "yes",
+    },
+    body: raw,
+  });
+  assert.equal(signed.status, 202);
+
+  const detail = await waitRun(signed.body.runId);
+  assert.equal(detail.run.status, "succeeded");
+  const event = detail.steps[0].data.$return_value.payload;
+
+  // Legacy shape: the parsed body is the event itself.
+  assert.equal(event.name, "pipedream");
+  // Pipedream shape: the body and request metadata are explicit fields.
+  assert.equal(event.body.name, "pipedream");
+  assert.equal(event.method, "POST");
+  assert.equal(event.path, "/hooks/development/echo");
+  assert.equal(event.query.source, "test");
+  assert.equal(event.headers["x-probe"], "yes");
+  assert.match(String(event.url), /^http:\/\/[^/]+\/hooks\/development\/echo\?source=test$/);
+});
+
 test("registered secrets stay scoped to their environment", async () => {
   await call("/api/secrets?env=development", {
     method: "PUT",
