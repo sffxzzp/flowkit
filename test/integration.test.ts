@@ -53,6 +53,16 @@ const secretCode = `export default defineComponent({
   },
 });`;
 
+const goStepCode = `package main
+
+import "github.com/PipedreamHQ/pipedream-go"
+
+func main() {
+	pd.Export("fromGo", true)
+	pd.Respond(map[string]interface{}{"status": 202, "headers": map[string]string{"x-from-go": "yes"}, "body": map[string]interface{}{"ok": true, "via": "go"}})
+}
+`;
+
 const delayCode = `export default defineWorkflow({
   name: "delay",
   description: "code-first suspension probe",
@@ -125,6 +135,13 @@ before(async () => {
     triggers: [{ type: "poll", url: "http://127.0.0.1:${feedPort}/items", interval: 10, idField: "id" }],
     steps: [{ name: "capture", language: "node", code: ${JSON.stringify(listenerCode)} }],
   }`);
+  workflowFile("go-probe", `{
+    name: "go-probe",
+    description: "go response probe",
+    triggers: [{ type: "webhook", path: "/hooks/go-probe", method: "POST" }],
+    syncResponse: true,
+    steps: [{ name: "go", language: "go", code: ${JSON.stringify(goStepCode)} }],
+  }`);
   writeFileSync(
     join(workflowsDir, "delay.ts"),
     `import { defineWorkflow } from ${JSON.stringify(sdk)};\n\n${delayCode}\n`,
@@ -156,7 +173,7 @@ after(async () => {
 });
 
 test("production starts empty instead of seeding from workflow files", () => {
-  assert.equal(entities.development.workflows.length, 6);
+  assert.equal(entities.development.workflows.length, 7);
   assert.equal(entities.production.workflows.length, 0);
   assert.equal(entities.production.store.listWorkflowSteps("probe").length, 0);
 });
@@ -306,6 +323,36 @@ test("webhook sync response and SSE cursor", async () => {
   );
   assert.doesNotMatch(tail, /event: log/);
   assert.match(tail, /event: end/);
+});
+
+test("a Go step's pd.Respond reaches the HTTP response", async () => {
+  // A stand-in `go` binary writes the result file the shim produces, so the
+  // response wiring is covered without requiring a Go toolchain.
+  const fakeGo = join(root, "fake-go");
+  writeFileSync(
+    fakeGo,
+    `#!/bin/sh\nprintf '%s' '{"exports":{"fromGo":true},"response":{"status":202,"headers":{"x-from-go":"yes"},"body":{"ok":true,"via":"go"}}}' > "$FLOWKIT_RESULT"\n`,
+    { mode: 0o755 }
+  );
+
+  const previous = process.env.FLOWKIT_GO;
+  process.env.FLOWKIT_GO = fakeGo;
+  try {
+    const response = await fetch(`${base}/hooks/development/go-probe`, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify({ ping: true }),
+    });
+    assert.equal(response.status, 202);
+    assert.equal(response.headers.get("x-from-go"), "yes");
+    assert.deepEqual(await response.json(), { ok: true, via: "go" });
+
+    const runs = await json("/api/runs?env=development&workflow=go-probe&limit=1");
+    assert.equal(runs.body.runs[0].status, "succeeded");
+  } finally {
+    if (previous === undefined) delete process.env.FLOWKIT_GO;
+    else process.env.FLOWKIT_GO = previous;
+  }
 });
 
 test("events trigger listeners through the shared emitter", async () => {

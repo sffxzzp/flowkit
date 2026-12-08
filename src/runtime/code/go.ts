@@ -1,5 +1,6 @@
 import { copyFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
+import type { HttpResponse } from "../../sdk/types.ts";
 import { runProcess } from "./proc.ts";
 import type { CodeRunInput, CodeRunResult } from "./types.ts";
 import { logOutput, scratchDir, sourceOf } from "./util.ts";
@@ -81,7 +82,11 @@ export async function runGoCode(input: CodeRunInput): Promise<CodeRunResult> {
 
   const payload = JSON.parse(readFileSync(resultPath, "utf8")) as {
     exports?: Record<string, unknown>;
+    response?: HttpResponse;
     exit?: string | null;
   };
+  // pd.Respond writes the response into the result file; forward it the same
+  // way the Node and Python runners call the responder directly.
+  if (payload.response) input.responder(payload.response);
   return { exports: payload.exports ?? {}, exit: payload.exit ?? undefined };
 }

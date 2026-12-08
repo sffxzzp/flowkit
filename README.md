@@ -168,7 +168,7 @@ code and renaming the language. What works as in Pipedream:
 | Node    | `export default defineComponent({ async run({ steps, $ }) })`, `return` → `steps.<name>.$return_value`, `$.export`, `$.respond`, `$.flow.exit`, `process.env`, automatic npm install |
 | Python  | `def handler(pd)`, `pd.steps`, returning a dict, `pd.export`, `pd.respond`, `pd.flow.exit`, `print` → logs, PyPI auto-install (incl. `# pipedream add-package`) |
 | Bash    | `$PIPEDREAM_STEPS` and `$PIPEDREAM_EXPORTS` with `key:json=<json>` lines      |
-| Go      | `func main()`, `pd.Steps`, `pd.Export`, `pd.Unmarshal` / `pd.MustUnmarshal`, `pd.StepsEnv` / `pd.ExportsEnv` |
+| Go      | `func main()`, `pd.Steps`, `pd.Export`, `pd.Respond`, `pd.Unmarshal` / `pd.MustUnmarshal`, `pd.StepsEnv` / `pd.ExportsEnv` |
 | Data    | `steps.trigger.event`, `steps.trigger.event.body` plus `headers`, `method`, `path`, `query`, `url` for HTTP triggers, `steps.trigger.context` (`id`, `ts`, `workflow_name`), `steps.<name>` |
 
 Known differences when porting a Pipedream workflow:
