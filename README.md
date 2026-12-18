@@ -262,9 +262,13 @@ unprivileged `node` user, and stores state in the `/data` volume. Compose binds
 `127.0.0.1:3000:3000` on purpose — put your own reverse proxy and auth in front
 before exposing it.
 
-The Docker workflow builds `linux/amd64` images and pushes them to GHCR on
-every push to `main` (`latest`, `main`, `sha-…`) and every `v*` tag (`1.2.0`,
-`1.2`, `latest`). Pull the published image with:
+The Docker workflow builds multi-architecture images for `linux/amd64` and
+`linux/arm64`, and pushes them to GHCR on every push to `main` (`latest`,
+`main`, `sha-…`) and every `v*` tag (`1.2.0`, `1.2`, `latest`). Docker pulls the
+matching architecture automatically, so the same tag works on x86 servers and
+ARM servers. Go step build cache is stored in `/data/go-cache`, so compiled
+packages are reused across container restarts and image upgrades as long as
+`/data` is a persistent volume. Pull the published image with:
 
 ```bash
 docker run -d --name flowkit -p 127.0.0.1:3000:3000 -v flowkit-data:/data \

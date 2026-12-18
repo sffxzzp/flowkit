@@ -30,6 +30,7 @@ COPY . .
 
 ENV NODE_ENV=production \
     FLOWKIT_DATA_DIR=/data \
+    GOCACHE=/data/go-cache \
     PORT=3000 \
     HOST=0.0.0.0
 
