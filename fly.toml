@@ -1,4 +1,4 @@
-# fly.toml app configuration file generated for redream on 2026-12-18T04:21:05Z
+# fly.toml app configuration file generated for redream on 2026-12-18T04:39:11Z
 #
 # See https://docs.fly.io/reference/configuration for information about how to use this file.
 #
@@ -30,13 +30,7 @@ swap_size_mb = 512
   auto_start_machines = true
   min_machines_running = 0
   processes = ['app']
-
-  [[http_service.checks]]
-    interval = '30s'
-    timeout = '5s'
-    grace_period = '15s'
-    method = 'GET'
-    path = '/api/health'
+  checks = [{ grace_period = '15s', interval = '30s', method = 'GET', path = '/api/health', timeout = '5s' }]
 
 [[vm]]
   memory = '256mb'
