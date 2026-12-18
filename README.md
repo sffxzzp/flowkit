@@ -278,6 +278,45 @@ docker run -d --name flowkit -p 127.0.0.1:3000:3000 -v flowkit-data:/data \
   ghcr.io/sffxzzp/redream:latest
 ```
 
+### Fly.io
+
+`fly.toml` uses app `redream` and region `iad` from Fly.io Launch and runs
+flowkit as one always-on Machine with a persistent volume mounted at `/data`,
+reachable at `https://redream.fly.dev` over HTTPS. Two SQLite databases and
+the in-process scheduler need exactly one Machine, so keep `--ha=false` and do
+not scale above one. If your app has another name or region, change `app` and
+`primary_region` in `fly.toml` and use the same values below.
+
+Fly Launch already created app `redream`; for a fresh app, run
+`fly apps create redream` first. Before the first deploy, sign in and check
+`fly volumes list`; if there is no `flowkit_data` volume in `iad`, create it
+with `fly volumes create flowkit_data --region iad --size 1`. Then set the
+admin token and deploy:
+
+```bash
+fly auth login
+token="$(openssl rand -hex 24)"; echo "$token"   # save this for the login page
+fly secrets set FLOWKIT_TOKEN="$token"
+fly deploy --ha=false
+```
+
+If an earlier deploy already started two Machines, run `fly scale count 1`
+before deploying. With GitHub auto-deploy enabled, prepare the volume and keep
+one Machine before pushing to `main`, because a push can trigger a deploy
+immediately. Once one Machine is running, GitHub auto-deploys update it in
+place and keep the volume. The first deploy can also create the volume from
+`initial_size` when no Machine exists yet.
+
+Set `FLOWKIT_TOKEN` before the first deploy and keep the value: without it the
+public UI and API are open to anyone, because they can read secrets and
+download the database. Webhook routes stay public so external services can
+call them. Open `https://redream.fly.dev/login` and sign in with the token.
+Deploys briefly stop the single Machine while the volume stays attached;
+`fly logs` shows startup output and `fly status` shows the Machine. The config
+keeps Fly Launch's 256MB Machine with 512MB swap, which gives cold Go builds
+room without raising memory; raise `memory` under `[[vm]]` and redeploy if
+larger steps still run out of memory.
+
 ## Configuration
 
 | Variable                  | Default        | Purpose                                        |
