@@ -301,11 +301,25 @@ fly deploy --ha=false
 ```
 
 If an earlier deploy already started two Machines, run `fly scale count 1`
-before deploying. With GitHub auto-deploy enabled, prepare the volume and keep
-one Machine before pushing to `main`, because a push can trigger a deploy
-immediately. Once one Machine is running, GitHub auto-deploys update it in
-place and keep the volume. The first deploy can also create the volume from
-`initial_size` when no Machine exists yet.
+before deploying. The `Deploy to Fly.io` GitHub Actions workflow deploys on
+every push to `main` and on manual runs with `flyctl deploy --remote-only
+--ha=false`, so prepare the volume and keep one Machine before pushing. Once
+one Machine is running, the workflow updates it in place and keeps the volume.
+The first deploy can also create the volume from `initial_size` when no
+Machine exists yet.
+
+Before the first push, add a Fly deploy token as the `FLY_API_TOKEN` repository
+secret (repo Settings → Secrets and variables → Actions):
+
+```bash
+fly tokens create deploy --app redream --expiry 8760h
+```
+
+Copy the whole value, including the `FlyV1 ` prefix. The workflow checks that
+`fly.toml` has `internal_port = 3000` before deploying, so a Fly web Launch PR
+that rewrites the port to 8080 fails instead of deploying a broken Machine.
+Use Git pushes or `workflow_dispatch` rather than the Fly dashboard's Launch
+button; turn off Fly's own GitHub integration if it also deploys on push.
 
 Set `FLOWKIT_TOKEN` before the first deploy and keep the value: without it the
 public UI and API are open to anyone, because they can read secrets and
