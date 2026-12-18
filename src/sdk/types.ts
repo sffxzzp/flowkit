@@ -151,7 +151,7 @@ export interface StepApi {
    */
   run<T>(name: string, fn: (ctx: StepContext) => T | Promise<T>, opts?: StepOptions): Promise<T>;
   /** Sleep, recorded as a step so long waits stay visible in history. */
-  delay(name: string, ms: number): Promise<void>;
+  delay(name: string, ms: number, opts?: Pick<StepOptions, "condition">): Promise<void>;
   /**
    * Run a Pipedream-style code step in node, python, bash or go.
    * Returns that step's exports, also available as `steps.<name>`.
@@ -167,6 +167,8 @@ export interface StepContext {
   step: StepApi;
 }
 
+export type WorkflowStepKind = "code" | "delay";
+
 /**
  * A step declared up front, so the editor can draw and edit it without
  * running the workflow. Steps run in order and their exports land in
@@ -174,11 +176,14 @@ export interface StepContext {
  */
 export interface WorkflowStepDef {
   name: string;
-  language: CodeLanguage;
+  kind?: WorkflowStepKind;
+  language?: CodeLanguage;
   /** Inline source. Use `file` to keep the source in its own file. */
   code?: string;
   /** Path to a script, resolved from the working directory. */
   file?: string;
+  /** Delay duration in ms when `kind === "delay"`. */
+  delayMs?: number;
   /** Python only: PyPI packages to install. */
   packages?: string[];
   env?: Record<string, string>;

@@ -6,13 +6,15 @@ import type {
   Dollar,
   Event,
   HttpResponse,
+  KVStore,
   StepApi,
   StepContext,
   StepOptions,
   Workflow,
 } from "../sdk/types.ts";
+import { runBus } from "./bus.ts";
 import { runCode } from "./code/index.ts";
-import { CancelledError, clearCancel, isCancelled } from "./cancel.ts";
+import { CancelledError, clearCancel, isCancelled, registerRunController } from "./cancel.ts";
 import { logStructured } from "./log.ts";
 import { notifyFailure, resetFailureStreak } from "./notify.ts";
 import type { Store } from "./store.ts";
@@ -42,6 +44,8 @@ export interface RunOptions {
   seedSteps?: Record<string, unknown>;
   /** Dispatch a named event to other workflows in this environment. */
   emit?: (name: string, payload: unknown) => string[];
+  /** Skip failure webhook / error_event / streak tracking (used for ad-hoc step tests). */
+  dryRun?: boolean;
 }
 
 /** Thrown by $.flow.exit(); ends the run without marking it failed. */
@@ -72,7 +76,20 @@ export class SuspendError extends Error {
 /** Delays at or above this are persisted and survive restarts. */
 const SUSPEND_AFTER_MS = 5_000;
 
-const sleep = (ms: number): Promise<void> => new Promise((resolve) => setTimeout(resolve, ms));
+function sleepAbortable(ms: number, signal: AbortSignal): Promise<void> {
+  if (signal.aborted) return Promise.reject(new CancelledError());
+  return new Promise((resolveSleep, rejectSleep) => {
+    const timer = setTimeout(() => {
+      signal.removeEventListener("abort", onAbort);
+      resolveSleep();
+    }, ms);
+    const onAbort = (): void => {
+      clearTimeout(timer);
+      rejectSleep(new CancelledError());
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+}
 
 function errorMessage(err: unknown): string {
   if (err instanceof Error) return err.message;
@@ -87,8 +104,7 @@ function errorMessage(err: unknown): string {
 /**
  * The `steps.trigger.event` a code step sees. HTTP triggers get Pipedream's
  * shape (`body`, `headers`, `method`, `path`, `query`, `url`) with the parsed
- * body also spread at the top level, which keeps workflows written against the
- * earlier "the event is the body" shape working.
+ * body also spread at the top level.
  */
 function codeEventFor(event: Event): unknown {
   if (event.type !== "webhook") return event.payload;
@@ -108,18 +124,38 @@ function codeEventFor(event: Event): unknown {
   };
 }
 
+function triggerContextFor(event: Event, workflowName: string) {
+  return {
+    event: codeEventFor(event),
+    context: {
+      id: event.id,
+      ts: event.at,
+      timestamp: event.at,
+      workflow_name: workflowName,
+      trigger_type: event.type,
+      name: event.name,
+      method: event.method,
+      headers: event.headers,
+      query: event.query,
+    },
+  };
+}
+
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   if (!Number.isFinite(ms) || ms <= 0) return promise;
-  return new Promise<T>((resolve, reject) => {
-    const timer = setTimeout(() => reject(new TimeoutError(`${label} timed out after ${ms}ms`)), ms);
+  return new Promise<T>((resolveTimeout, rejectTimeout) => {
+    const timer = setTimeout(
+      () => rejectTimeout(new TimeoutError(`${label} timed out after ${ms}ms`)),
+      ms
+    );
     promise.then(
       (value) => {
         clearTimeout(timer);
-        resolve(value);
+        resolveTimeout(value);
       },
       (err: unknown) => {
         clearTimeout(timer);
-        reject(err);
+        rejectTimeout(err);
       }
     );
   });
@@ -143,10 +179,27 @@ export async function execute(
   const deadline = started + timeoutMs;
   const checkpoints = options.resume ? store.completedSteps(id) : new Map<string, unknown>();
   const envName = options.env;
-  const secrets = store.getSecrets();
-  const secretValues = Object.values(secrets)
-    .filter((value) => value.length >= 4)
-    .sort((a, b) => b.length - a.length);
+  const signal = registerRunController(id);
+
+  // Build secret map without exposing FLOWKIT_* system env variables.
+  const dbSecrets = store.getSecrets();
+  const safeSecrets: Record<string, string> = {};
+  for (const [k, v] of Object.entries(dbSecrets)) {
+    if (!k.startsWith("FLOWKIT_")) safeSecrets[k] = v;
+  }
+
+  const secretValues = Object.values(safeSecrets).filter((value) => value.length >= 4);
+  if (process.env.FLOWKIT_TOKEN && process.env.FLOWKIT_TOKEN.length >= 4) {
+    secretValues.push(process.env.FLOWKIT_TOKEN);
+  }
+  const addRedacted = (value: string): void => {
+    if (value.length >= 4 && !secretValues.includes(value)) {
+      secretValues.push(value);
+      secretValues.sort((a, b) => b.length - a.length);
+    }
+  };
+  secretValues.sort((a, b) => b.length - a.length);
+
   /** Never persist or stream a registered secret verbatim. */
   const redact = (message: string): string => {
     let safe = message;
@@ -162,6 +215,7 @@ export async function execute(
   } else {
     store.createRun({ id, workflow: workflow.name, trigger: event.type, startedAt, event });
   }
+  runBus.emitStatus(envName, id, "running");
 
   const exports: Record<string, unknown> = {};
   const steps: Record<string, unknown> = { ...(options.seedSteps ?? {}) };
@@ -169,7 +223,8 @@ export async function execute(
 
   const log = (step: string | undefined, level: "info" | "warn" | "error", message: string): void => {
     const safe = redact(message);
-    store.log(id, step ?? null, level, safe);
+    const entry = store.log(id, step ?? null, level, safe);
+    runBus.emitLog(envName, id, entry);
     logStructured(safe, { level, env: envName, workflow: workflow.name, runId: id, step });
   };
 
@@ -184,9 +239,41 @@ export async function execute(
       durationMs: 0,
       error: null,
     });
+    runBus.emitStatus(envName, id, "cancelled");
     clearCancel(id);
     return { id, workflow: workflow.name, status: "cancelled", durationMs: 0, exports };
   }
+
+  const kv: KVStore = {
+    get<T = unknown>(key: string): T | undefined {
+      return store.getKV(workflow.name, key) as T | undefined;
+    },
+    set(key, value) {
+      store.setKV(workflow.name, key, value);
+    },
+    delete(key) {
+      store.deleteKV(workflow.name, key);
+    },
+    keys() {
+      return store.listKVEntries(workflow.name).map((entry) => entry.key);
+    },
+  };
+
+  const secretLookup = (name: string): string => {
+    if (name.startsWith("FLOWKIT_")) {
+      throw new Error(`access to internal variable ${name} is forbidden`);
+    }
+    const value = safeSecrets[name] ?? process.env[name];
+    if (!value) {
+      throw new Error(`missing secret ${name}: add it in Settings → Secrets or the process environment`);
+    }
+    addRedacted(value);
+    return value;
+  };
+
+  const emitFn = (name: string, payload?: unknown): string[] => {
+    return options.emit ? options.emit(name, payload) : [];
+  };
 
   const dollar: Dollar = {
     runId: id,
@@ -202,30 +289,9 @@ export async function execute(
         throw new FlowExit(reason);
       },
     },
-    secret(name) {
-      const value = secrets[name] ?? process.env[name];
-      if (!value) {
-        throw new Error(`missing secret ${name}: add it in Settings → Secrets or the process environment`);
-      }
-      return value;
-    },
-    store: {
-      get<T = unknown>(key: string): T | undefined {
-        return store.getKV(workflow.name, key) as T | undefined;
-      },
-      set(key, value) {
-        store.setKV(workflow.name, key, value);
-      },
-      delete(key) {
-        store.deleteKV(workflow.name, key);
-      },
-      keys() {
-        return store.listKVEntries(workflow.name).map((entry) => entry.key);
-      },
-    },
-    emit(name, payload) {
-      return options.emit ? options.emit(name, payload) : [];
-    },
+    secret: secretLookup,
+    store: kv,
+    emit: emitFn,
     log(message: string) {
       log(undefined, "info", message);
     },
@@ -267,7 +333,7 @@ export async function execute(
           "$",
           `"use strict"; return Boolean(${opts.condition});`
         ) as (steps: unknown, trigger: Event, dollar: Dollar) => boolean;
-        keep = evaluate({ ...steps }, event, dollar);
+        keep = evaluate({ trigger: triggerContextFor(event, workflow.name), ...steps }, event, dollar);
       } catch (err) {
         const message = redact(`condition failed: ${errorMessage(err)}`);
         store.saveStep({ runId: id, step: name, status: "failed", durationMs: 0, error: message });
@@ -317,7 +383,7 @@ export async function execute(
         if (attempt < attempts) {
           const waitMs = (opts.retryDelayMs ?? 500) * Math.pow(2, attempt - 1);
           log(name, "warn", `${errorMessage(err)} — retrying in ${waitMs}ms`);
-          await sleep(waitMs);
+          await sleepAbortable(waitMs, signal);
         }
       }
     }
@@ -330,7 +396,6 @@ export async function execute(
       log(name, "warn", "continuing (continue on error)");
       return undefined as T;
     }
-    // Mark it so the run-level handler doesn't print the same error twice.
     lastError = Object.assign(lastError instanceof Error ? lastError : new Error(message), {
       stepReported: true,
     });
@@ -339,81 +404,81 @@ export async function execute(
 
   const code = async <T = Record<string, unknown>>(opts: CodeStepOptions): Promise<T> => {
     const name = opts.name ?? "code";
-    return runStep<T>(name, async (ctx) => {
-      const stepsForCode: Record<string, unknown> = {
-        trigger: {
-          event: codeEventFor(event),
-          context: {
-            id: event.id,
-            // `ts` matches Pipedream's steps.trigger.context; keep `timestamp`
-            // for workflows written against the earlier shape.
-            ts: event.at,
-            timestamp: event.at,
-            workflow_name: workflow.name,
-            trigger_type: event.type,
-            name: event.name,
-            method: event.method,
-            headers: event.headers,
-            query: event.query,
+    return runStep<T>(
+      name,
+      async (ctx) => {
+        const stepsForCode: Record<string, unknown> = {
+          trigger: triggerContextFor(event, workflow.name),
+          ...ctx.steps,
+        };
+        const remaining = Math.max(50, deadline - Date.now());
+        const budget = Math.min(opts.timeoutMs ?? remaining, remaining);
+        try {
+          const source =
+            opts.code ?? (opts.file ? readFileSync(resolve(process.cwd(), opts.file), "utf8") : "");
+          store.saveStepMeta(id, name, opts.language, source);
+        } catch {
+          // metadata is best effort
+        }
+        const result = await runCode({
+          language: opts.language,
+          code: opts.code,
+          file: opts.file,
+          packages: opts.packages,
+          env: opts.env,
+          secrets: safeSecrets,
+          steps: stepsForCode,
+          event,
+          runId: id,
+          stepName: name,
+          dollar,
+          kv,
+          secretLookup,
+          emit: emitFn,
+          responder: (res) => {
+            response = res;
           },
-        },
-        ...ctx.steps,
-      };
-      const budget = Math.max(1000, Math.min(opts.timeoutMs ?? deadline - Date.now(), deadline - Date.now()));
-      try {
-        const source = opts.code ?? (opts.file ? readFileSync(resolve(process.cwd(), opts.file), "utf8") : "");
-        store.saveStepMeta(id, name, opts.language, source);
-      } catch {
-        // metadata is best effort
-      }
-      const result = await runCode({
-        language: opts.language,
-        code: opts.code,
-        file: opts.file,
-        packages: opts.packages,
-        env: { ...secrets, ...opts.env, FLOWKIT_DB: store.file },
-        steps: stepsForCode,
-        event,
-        runId: id,
-        stepName: name,
-        dollar,
-        responder: (res) => {
-          response = res;
-        },
-        log: (message, level = "info") => log(name, level, message),
-        timeoutMs: budget,
-        cwd: process.cwd(),
-      });
-      if (result.exit) throw new FlowExit(result.exit);
-      return result.exports as T;
-    }, opts);
+          log: (message, level = "info") => log(name, level, message),
+          timeoutMs: budget,
+          cwd: process.cwd(),
+          signal,
+        });
+        if (result.exit) throw new FlowExit(result.exit);
+        return result.exports as T;
+      },
+      opts
+    );
   };
 
   const stepApi: StepApi = {
     run: runStep,
     code,
-    async delay(name: string, ms: number) {
-      await runStep(name, async () => {
-        const existing = store.getSuspension(id);
-        if (existing && existing.step === name) {
-          const resumeAt = Date.parse(existing.resumeAt);
-          if (Number.isFinite(resumeAt) && Date.now() < resumeAt) throw new SuspendError();
-          store.deleteSuspension(id);
-          return { delayedMs: ms, resumed: true };
-        }
-        if (ms >= SUSPEND_AFTER_MS) {
-          store.setSuspension({
-            runId: id,
-            workflow: workflow.name,
-            step: name,
-            resumeAt: new Date(Date.now() + ms).toISOString(),
-          });
-          log(name, "info", `suspended for ${Math.round(ms / 1000)}s`);
-          throw new SuspendError();
-        }
-        await sleep(ms);
-        return { delayedMs: ms };
-      });
+    async delay(name: string, ms: number, opts?: Pick<StepOptions, "condition">) {
+      await runStep(
+        name,
+        async () => {
+          const existing = store.getSuspension(id);
+          if (existing && existing.step === name) {
+            const resumeAt = Date.parse(existing.resumeAt);
+            if (Number.isFinite(resumeAt) && Date.now() < resumeAt) throw new SuspendError();
+            store.deleteSuspension(id);
+            return { delayedMs: ms, resumed: true };
+          }
+          if (ms >= SUSPEND_AFTER_MS) {
+            store.setSuspension({
+              runId: id,
+              workflow: workflow.name,
+              step: name,
+              resumeAt: new Date(Date.now() + ms).toISOString(),
+            });
+            log(name, "info", `suspended for ${Math.round(ms / 1000)}s`);
+            throw new SuspendError();
+          }
+          await sleepAbortable(ms, signal);
+          return { delayedMs: ms };
+        },
+        opts
+      );
     },
   };
 
@@ -463,28 +528,32 @@ export async function execute(
       error: error ?? null,
     });
   }
+  runBus.emitStatus(envName, id, status);
   clearCancel(id);
 
   const result: RunResult = { id, workflow: workflow.name, status, error, durationMs, exports, response };
 
-  if (status === "succeeded" || status === "exited") {
-    resetFailureStreak(store, workflow.name);
-  }
+  if (!options.dryRun) {
+    if (status === "succeeded" || status === "exited") {
+      resetFailureStreak(store, workflow.name);
+    }
 
-  if (status === "failed" || status === "timed_out") {
-    void notifyFailure(store, workflow, event, result);
-    const errorEvent = store.getSetting("error_event");
-    if (errorEvent && options.emit) {
-      try {
-        options.emit(errorEvent, {
-          runId: id,
-          workflow: workflow.name,
-          status,
-          error: error ?? null,
-          event,
-        });
-      } catch {
-        // a failing error handler must not change this run's outcome
+    if (status === "failed" || status === "timed_out") {
+      void notifyFailure(store, workflow, event, result);
+      const errorEvent = store.getSetting("error_event");
+      const isSelfErrorEvent = event.type === "event" && event.name === errorEvent;
+      if (errorEvent && !isSelfErrorEvent && options.emit) {
+        try {
+          options.emit(errorEvent, {
+            runId: id,
+            workflow: workflow.name,
+            status,
+            error: error ?? null,
+            event,
+          });
+        } catch {
+          // a failing error handler must not change this run's outcome
+        }
       }
     }
   }

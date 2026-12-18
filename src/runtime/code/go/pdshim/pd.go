@@ -65,12 +65,7 @@ func Log(args ...interface{}) {
 func Flush() {
 	out := map[string]interface{}{"exports": exports}
 	if response != nil {
-		if status, ok := response["status"]; ok {
-			out["response"] = response
-			_ = status
-		} else {
-			out["response"] = response
-		}
+		out["response"] = response
 	}
 	data, err := json.Marshal(out)
 	if err != nil {

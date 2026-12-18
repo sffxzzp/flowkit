@@ -227,7 +227,6 @@ table.rtable .num { text-align: right; font-variant-numeric: tabular-nums; }
 }
 .canvas { padding: 20px 18px 26px; background: #fbfcfd; border-right: 1px solid var(--line); }
 .canvas-scroll { max-height: calc(100vh - 190px); overflow-y: auto; padding-right: 4px; }
-.nodes { display: flex; flex-direction: column; }
 .node {
   position: relative; display: flex; align-items: center; gap: 10px;
   padding: 10px 11px; background: #fff; border: 1px solid var(--line);
@@ -252,6 +251,7 @@ table.rtable .num { text-align: right; font-variant-numeric: tabular-nums; }
 .node .icon.python { background: #fff3e0; color: #9a5b00; }
 .node .icon.bash { background: #eceff1; color: #263238; }
 .node .icon.go { background: #e3f2fd; color: #0d47a1; }
+.node .icon.delay { background: var(--purple-soft); color: var(--purple); }
 .node .body { min-width: 0; flex: 1; }
 .node .name { font-weight: 600; font-size: 13px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .node .sub { color: var(--muted); font-size: 11.5px; margin-top: 1px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
@@ -320,13 +320,6 @@ pre.json {
   padding: 11px 12px; overflow: auto; font-size: 12px; line-height: 1.55;
   font-family: var(--mono); max-height: 380px; white-space: pre;
 }
-.results { border: 1px solid var(--line); border-radius: 8px; overflow: hidden; }
-.results-head { display: flex; gap: 2px; border-bottom: 1px solid var(--line); padding: 0 6px; background: #fbfcfd; }
-.results-head button {
-  background: none; border: 0; padding: 9px 9px; cursor: pointer; color: var(--muted);
-  font-size: 12.5px; border-bottom: 2px solid transparent;
-}
-.results-head button.active { color: var(--text); border-bottom-color: var(--blue); font-weight: 600; }
 .results-body { padding: 12px; }
 .result-banner { display: flex; gap: 10px; align-items: flex-start; padding: 9px 11px; border-radius: 7px; font-size: 12.5px; margin-bottom: 10px; }
 .result-banner.ok { background: var(--green-soft); border-left: 3px solid var(--green); color: #054f31; }
@@ -418,33 +411,16 @@ dialog::backdrop { background: rgba(16, 24, 40, 0.42); }
 @keyframes toast-in { from { opacity: 0; transform: translateY(6px); } to { opacity: 1; transform: none; } }
 
 /* -------------------------------------------------------------------- misc */
-.trigger-card {
-  display: flex; gap: 10px; align-items: flex-start; padding: 11px 12px;
-  border: 1px solid var(--line); border-radius: 8px; background: #fff;
-}
-.trigger-card .body { flex: 1; min-width: 0; }
-.trigger-card .name { font-weight: 600; font-size: 13px; }
-.trigger-card .sub { color: var(--muted); font-size: 11.5px; margin-top: 2px; word-break: break-all; }
 .url-row { display: flex; gap: 6px; align-items: center; margin-top: 4px; flex-wrap: wrap; }
 .url-row code { font-size: 11.5px; background: #f2f4f7; padding: 2px 6px; border-radius: 5px; word-break: break-all; }
 .section { display: flex; flex-direction: column; gap: 10px; }
-.section-head { display: flex; align-items: center; gap: 10px; }
-.section-head h2 { font-size: 14px; margin: 0; font-weight: 650; }
-.section-head .spacer { flex: 1; }
 .search-row { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
 .pill-row { display: flex; gap: 5px; flex-wrap: wrap; }
 .kv-value { font-family: var(--mono); font-size: 12px; max-width: 420px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
-.id-text { font-family: var(--mono); font-size: 11.5px; color: var(--muted); }
-.dropzone {
-  border: 1px dashed var(--line-strong); border-radius: 8px; padding: 16px;
-  text-align: center; color: var(--muted); font-size: 12.5px;
-}
-.dropzone.over { border-color: var(--blue); background: var(--blue-soft); color: #0b5cad; }
 .versions { display: flex; flex-direction: column; gap: 8px; }
 .version-row { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: 8px; }
 .version-row.current { border-color: #abefc6; background: var(--green-soft); }
 .version-row .spacer { flex: 1; }
-.stat-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(140px, 1fr)); gap: 10px; }
 
 @media (max-width: 980px) {
   #app { grid-template-columns: 1fr; align-content: start; }

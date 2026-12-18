@@ -3,6 +3,52 @@ import { join, resolve } from "node:path";
 import { dataDir } from "../paths.ts";
 import type { CodeRunInput } from "./types.ts";
 
+const locks = new Map<string, Promise<unknown>>();
+
+/** Serializes async operations sharing a key (e.g. package installs, Go builds). */
+export async function withLock<T>(key: string, fn: () => Promise<T>): Promise<T> {
+  const prev = locks.get(key) ?? Promise.resolve();
+  let release!: () => void;
+  const next = new Promise<void>((resolveLock) => {
+    release = resolveLock;
+  });
+  const tail = prev.then(() => next);
+  locks.set(key, tail);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (locks.get(key) === tail) locks.delete(key);
+  }
+}
+
+/**
+ * Child process environment: inherits host env without FLOWKIT_* control vars
+ * (such as FLOWKIT_TOKEN), then overlays environment secrets and step env.
+ */
+export function sanitizedChildEnv(
+  secrets: Record<string, string>,
+  stepEnv?: Record<string, string>
+): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (key.startsWith("FLOWKIT_")) continue;
+    if (value !== undefined) env[key] = value;
+  }
+  for (const [key, value] of Object.entries(secrets)) {
+    if (key.startsWith("FLOWKIT_")) continue;
+    env[key] = value;
+  }
+  if (stepEnv) {
+    for (const [key, value] of Object.entries(stepEnv)) {
+      if (key.startsWith("FLOWKIT_")) continue;
+      env[key] = value;
+    }
+  }
+  return env;
+}
+
 export function sourceOf(input: CodeRunInput): string {
   if (input.code && input.code.trim()) return input.code;
   if (input.file) return readFileSync(resolve(input.cwd, input.file), "utf8");
@@ -31,6 +77,25 @@ function prune(base: string, keep: number): void {
   } catch {
     // pruning is best-effort
   }
+}
+
+export function createLineLogger(
+  input: CodeRunInput,
+  level: "info" | "error" = "info",
+  maxLines = 200
+): (line: string) => void {
+  let count = 0;
+  let truncatedNotified = false;
+  return (line: string) => {
+    if (!line.trim()) return;
+    if (count < maxLines) {
+      count += 1;
+      input.log(line, level);
+    } else if (!truncatedNotified) {
+      truncatedNotified = true;
+      input.log("... additional output lines truncated", "warn");
+    }
+  };
 }
 
 export function logOutput(input: CodeRunInput, stdout: string, level: "info" | "error" = "info"): void {

@@ -31,7 +31,7 @@ No external services: one Bun process, two SQLite files under `.data/`.
 
 ## Requirements
 
-- Bun >= 1.4 (the runtime and the CLI run `.ts` files directly).
+- Bun >= 1.2 (the runtime and the CLI run `.ts` files directly).
 - Optional, per step language: `python3`, `bash`, and a Go toolchain.
 
 ## Quick start
@@ -46,12 +46,13 @@ Then open <http://127.0.0.1:3000/>. The first start creates
 routes.
 
 `development` seeds declarative workflows from `workflows/` on first load;
-`production` starts empty until you deploy a workflow.
+afterward, all UI edits, imports, and new workflows live in SQLite (surviving
+container rebuilds). `production` starts empty until you deploy a workflow.
 
 ## Writing a workflow
 
 A declarative workflow — the steps are editable in the UI and drawn in the
-builder:
+builder (including durable `kind: "delay"` wait steps):
 
 ```ts
 // workflows/hello.ts
@@ -118,7 +119,7 @@ level so `steps.trigger.event.name` keeps working.
 
 | Type     | Fires when                          | Notes                                                          |
 | -------- | ----------------------------------- | -------------------------------------------------------------- |
-| `webhook`| An HTTP request hits its path       | Mounted under `/hooks/<env>/…`; optional `secret` verifies an `x-flowkit-signature: sha256=<hex>` (or `x-hub-signature-256`) body signature |
+| `webhook`| An HTTP request hits its path       | Mounted under `/hooks/<env>/…` (reserved `/api`, `/ui`, `/auth`, `/login`, `/metrics` rejected); optional `secret` verifies `x-flowkit-signature: sha256=<hex>` (or `x-hub-signature-256`) |
 | `cron`   | A 5-field schedule matches          | `timezone` supported; `catchUp: true` runs once for fires missed while down. Dispatched in `production` only |
 | `poll`   | An interval elapses                 | Polls a URL, emits one event per new item, dedupes on `idField`; minimum 10s |
 | `event`  | Another workflow calls `$.emit(name)`| Same environment only                                          |
@@ -133,6 +134,7 @@ Every step accepts:
 
 | Option            | Meaning                                                     |
 | ----------------- | ----------------------------------------------------------- |
+| `kind`            | `"code"` (default) or `"delay"` (declarative durable wait using `delayMs`) |
 | `retries`         | Extra attempts after the first failure (default `0`)        |
 | `retryDelayMs`    | Base backoff, doubled per retry (default `500`)             |
 | `timeoutMs`       | Per-attempt timeout                                         |
@@ -166,7 +168,7 @@ code and renaming the language. What works as in Pipedream:
 | Area    | Supported                                                                    |
 | ------- | ---------------------------------------------------------------------------- |
 | Node    | `export default defineComponent({ async run({ steps, $ }) })`, `return` → `steps.<name>.$return_value`, `$.export`, `$.respond`, `$.flow.exit`, `process.env`, automatic package install |
-| Python  | `def handler(pd)`, `pd.steps`, returning a dict, `pd.export`, `pd.respond`, `pd.flow.exit`, `print` → logs, PyPI auto-install (incl. `# pipedream add-package`) |
+| Python  | `def handler(pd)`, `pd.steps`, returning a dict, `pd.export`, `pd.respond`, `pd.secret`, `pd.emit`, `pd.flow.exit`, `print` → logs, PyPI auto-install (incl. `# pipedream add-package`) |
 | Bash    | `$PIPEDREAM_STEPS` and `$PIPEDREAM_EXPORTS` with `key:json=<json>` lines      |
 | Go      | `func main()`, `pd.Steps`, `pd.Export`, `pd.Respond`, `pd.Unmarshal` / `pd.MustUnmarshal`, `pd.StepsEnv` / `pd.ExportsEnv` |
 | Data    | `steps.trigger.event`, `steps.trigger.event.body` plus `headers`, `method`, `path`, `query`, `url` for HTTP triggers, `steps.trigger.context` (`id`, `ts`, `workflow_name`), `steps.<name>` |
@@ -181,26 +183,29 @@ Known differences when porting a Pipedream workflow:
   `body`, `headers`, `method`, `path`, `query` or `url` key, the Pipedream
   field wins; read the original under `.body`.
 - **No `$.flow.delay` / `$.flow.suspend` / `$.flow.rerun`, no `$.context`.**
-  Use `step.delay(name, ms)` at the workflow level instead — waits over 5s
-  suspend the run and resume after a restart.
+  Use declarative `kind: "delay"` steps or imperative `step.delay(name, ms)` — waits ≥ 5s
+  suspend the run in SQLite and resume after a restart.
 - **No destinations or connected accounts.** `$.send.*`, `$.service`, app props
   and `this.<app>.$auth` are unavailable; keep tokens in Secrets and call the
   API with `fetch`. Sources/app triggers become webhook, poll or cron triggers.
-- **Node steps run on Bun as ESM in-process**, so `require()` is unavailable;
-  use `import`. Code runs in the server process, not a separate sandbox, and
-  missing npm packages are installed with `bun add --no-save --omit=dev`
-  (override the binary with `FLOWKIT_BUN`).
+- **All 4 languages run in isolated child processes** (with `FLOWKIT_*` control
+  vars stripped from `process.env` and `$.store`/`$.secret`/`$.emit` proxied via
+  a local fd pipe RPC). Node steps run on Bun as ESM/TS in a fresh subprocess,
+  and missing npm packages are installed under `${FLOWKIT_DATA_DIR}/node_modules`
+  (override the binary with `FLOWKIT_BUN`). Cancelling a running step terminates
+  the child process immediately.
 - **Cron and poll triggers fire in `production` only**; `development` schedules
   are listed but not dispatched.
 - **Python `pd.flow.exit()` exits immediately** instead of at the end of the
-  step. Go steps need a Go toolchain on `PATH` (or `FLOWKIT_GO`).
+  step. Go steps cache compiled binaries by content hash under
+  `${FLOWKIT_DATA_DIR}/go-bin` and need a Go toolchain on `PATH` (or `FLOWKIT_GO`).
 
 ## Environments, deploys and rollback
 
 `development` is where you edit and test. `production` only loads workflows that
-have a deployed version, so drafts cannot leak into it. Deploying snapshots the
+have a deployed version from `production.db`, so drafts cannot leak into it. Deploying snapshots the
 workflow's steps and metadata; the UI shows pending changes, version history
-diffs, and can roll back to any earlier version.
+diffs (including step reordering), and can roll back to any earlier version.
 
 ```bash
 flowkit deploy api-sync --note "tighten retries"
@@ -235,8 +240,8 @@ flowkit logs [--workflow name] [--limit n] [--env name]
 flowkit show <runId> [--env name]
 flowkit events [--workflow name] [--env name]
 flowkit replay <runId|eventId> [--env name]
-flowkit deploy <workflow> [--note text] [--json]
-flowkit rollback <workflow> <version>
+flowkit deploy <workflow> [--note text] [--json] [--url http://host:3000]
+flowkit rollback <workflow> <version> [--url http://host:3000]
 flowkit trigger <workflow> [--payload '<json>'] [--env name] [--url http://host:3000]
 flowkit export <workflow> [--env name]
 flowkit secrets [list|set NAME VALUE|delete NAME|copy --to env] [--env name]
@@ -248,10 +253,10 @@ flowkit restore <backup.db> [--env name]
 
 The API is JSON under `/api`, with `/api/health` always open (used by the
 Docker healthcheck). Set `FLOWKIT_TOKEN` to require auth, accepted as a bearer
-token, an `x-flowkit-token` header, or an HttpOnly session cookie from `/login`;
-cookie-authenticated writes are Origin-checked. Unset keeps the server open,
-which is only safe on localhost, since the UI can read secrets and download the
-database.
+token, an `x-flowkit-token` header, or an HMAC-signed HttpOnly session cookie
+from `POST /auth/login` (`/login`); cookie-authenticated mutations are Origin-checked.
+Unset keeps the server open, which is only safe on localhost, since the UI can
+read secrets and download the database.
 
 ## Docker
 
@@ -261,7 +266,8 @@ docker compose up -d --build
 
 The image includes Bun (which runs both the server and Node code steps),
 Python, Bash, Go and common CLI tools, drops to the unprivileged `bun` user,
-and stores state in the `/data` volume. Compose binds
+and stores state in the `/data` volume. For a lightweight Bun + Bash-only image,
+pass `--build-arg WITH_PYTHON=0 --build-arg WITH_GO=0`. Compose binds
 `127.0.0.1:3000:3000` on purpose — put your own reverse proxy and auth in front
 before exposing it.
 
@@ -269,9 +275,9 @@ The Docker workflow builds multi-architecture images for `linux/amd64` and
 `linux/arm64`, and pushes them to GHCR on every push to `main` (`latest`,
 `main`, `sha-…`) and every `v*` tag (`1.2.0`, `1.2`, `latest`). Docker pulls the
 matching architecture automatically, so the same tag works on x86 servers and
-ARM servers. Go step build cache is stored in `/data/go-cache`, so compiled
-packages are reused across container restarts and image upgrades as long as
-`/data` is a persistent volume. Pull the published image with:
+ARM servers. Compiled Go binaries and build caches live in `/data/go-bin` and `/data/go-cache`, so compiled
+steps are reused across restarts and image upgrades as long as `/data` is a
+persistent volume. Pull the published image with:
 
 ```bash
 docker run -d --name flowkit -p 127.0.0.1:3000:3000 -v flowkit-data:/data \
@@ -336,7 +342,7 @@ loaded on start (see `.env.example`).
 
 ```bash
 bun run typecheck     # tsc --noEmit
-bun test              # runtime, CLI, features and integration suites
+bun run test          # runtime, CLI, features and integration suites
 bun run test:ui       # Playwright smoke tests against a fixture server
 bun run build:ui      # rebuild src/ui/vendor/codemirror.js from editor-src.js
 ```

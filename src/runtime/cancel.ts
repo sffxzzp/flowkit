@@ -1,9 +1,9 @@
 /**
- * Cooperative cancellation. A run is checked between steps and before each
- * retry; long-running child processes are not killed (they finish or hit their
- * own timeout), which is documented in the UI.
+ * Run cancellation with immediate AbortSignal propagation to running child
+ * processes and cooperative checks between steps/retries.
  */
 const cancelled = new Set<string>();
+const controllers = new Map<string, AbortController>();
 
 export class CancelledError extends Error {
   constructor(message = "run cancelled") {
@@ -12,8 +12,21 @@ export class CancelledError extends Error {
   }
 }
 
+export function registerRunController(runId: string): AbortSignal {
+  const existing = controllers.get(runId);
+  if (existing) return existing.signal;
+  const controller = new AbortController();
+  controllers.set(runId, controller);
+  if (cancelled.has(runId)) controller.abort();
+  return controller.signal;
+}
+
 export function requestCancel(runId: string): void {
   cancelled.add(runId);
+  const controller = controllers.get(runId);
+  if (controller && !controller.signal.aborted) {
+    controller.abort();
+  }
 }
 
 export function isCancelled(runId: string): boolean {
@@ -22,4 +35,5 @@ export function isCancelled(runId: string): boolean {
 
 export function clearCancel(runId: string): void {
   cancelled.delete(runId);
+  controllers.delete(runId);
 }

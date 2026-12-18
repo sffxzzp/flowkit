@@ -1,8 +1,10 @@
 import { readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { CancelledError } from "../cancel.ts";
+import { TimeoutError } from "../runner.ts";
 import { runProcess } from "./proc.ts";
 import type { CodeRunInput, CodeRunResult } from "./types.ts";
-import { logOutput, scratchDir, sourceOf } from "./util.ts";
+import { createLineLogger, sanitizedChildEnv, scratchDir, sourceOf } from "./util.ts";
 
 /**
  * Runs a Bash step with Pipedream's conventions:
@@ -24,18 +26,18 @@ export async function runBashCode(input: CodeRunInput): Promise<CodeRunResult> {
   const result = await runProcess(shell, [scriptPath], {
     cwd: dir,
     env: {
-      ...process.env,
-      ...input.env,
+      ...sanitizedChildEnv(input.secrets, input.env),
       PIPEDREAM_STEPS: stepsPath,
       PIPEDREAM_EXPORTS: exportsPath,
     },
     timeoutMs: input.timeoutMs,
+    signal: input.signal,
+    onStdoutLine: createLineLogger(input, "info"),
+    onStderrLine: createLineLogger(input, "error"),
   });
 
-  if (result.stdout.trim()) logOutput(input, result.stdout);
-  if (result.stderr.trim()) logOutput(input, result.stderr, "error");
-
-  if (result.timedOut) throw new Error(`bash step "${input.stepName}" timed out`);
+  if (result.cancelled) throw new CancelledError();
+  if (result.timedOut) throw new TimeoutError(`bash step "${input.stepName}" timed out`);
   if (result.code !== 0) {
     throw new Error(`bash step "${input.stepName}" exited with code ${result.code ?? "null"}`);
   }

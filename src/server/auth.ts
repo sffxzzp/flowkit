@@ -1,7 +1,7 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import type { IncomingMessage } from "node:http";
 
-/** Cookie that carries a verified builder session. */
+/** Cookie that carries a verified builder session (HMAC-derived, never raw token). */
 export const SESSION_COOKIE = "flowkit_token";
 
 export interface AuthConfig {
@@ -24,6 +24,11 @@ function digest(value: string): Buffer {
   return createHash("sha256").update(value).digest();
 }
 
+/** Derive a deterministic HMAC session value from the configured admin token. */
+export function sessionToken(token: string): string {
+  return createHmac("sha256", token).update("flowkit-session-v1").digest("hex");
+}
+
 /** Constant-time comparison that does not reveal the expected token length. */
 export function tokensMatch(provided: string | undefined, expected: string | undefined): boolean {
   if (!expected) return true;
@@ -37,7 +42,11 @@ export function cookieValue(header: string | undefined, name: string): string | 
     const index = part.indexOf("=");
     if (index === -1) continue;
     if (part.slice(0, index).trim() !== name) continue;
-    return decodeURIComponent(part.slice(index + 1).trim());
+    try {
+      return decodeURIComponent(part.slice(index + 1).trim());
+    } catch {
+      return undefined;
+    }
   }
   return undefined;
 }
@@ -55,15 +64,15 @@ function headerToken(req: IncomingMessage): string | undefined {
 }
 
 export function tokenFromRequest(req: IncomingMessage): string | undefined {
-  return (
-    bearer(req) ??
-    headerToken(req) ??
-    cookieValue(req.headers.cookie, SESSION_COOKIE)
-  );
+  return bearer(req) ?? headerToken(req);
 }
 
 export function isAuthorized(req: IncomingMessage, expected: string | undefined): boolean {
-  return tokensMatch(tokenFromRequest(req), expected);
+  if (!expected) return true;
+  const direct = tokenFromRequest(req);
+  if (direct && tokensMatch(direct, expected)) return true;
+  const cookie = cookieValue(req.headers.cookie, SESSION_COOKIE);
+  return Boolean(cookie && tokensMatch(cookie, sessionToken(expected)));
 }
 
 /**
@@ -84,12 +93,15 @@ export function isSameOrigin(req: IncomingMessage): boolean {
 
 export function isCookieAuth(req: IncomingMessage, expected: string | undefined): boolean {
   if (!expected) return false;
-  return tokensMatch(cookieValue(req.headers.cookie, SESSION_COOKIE), expected);
+  const direct = tokenFromRequest(req);
+  if (direct && tokensMatch(direct, expected)) return false;
+  const cookie = cookieValue(req.headers.cookie, SESSION_COOKIE);
+  return Boolean(cookie && tokensMatch(cookie, sessionToken(expected)));
 }
 
 export function sessionCookie(token: string, secure: boolean): string {
   const attrs = [
-    `${SESSION_COOKIE}=${encodeURIComponent(token)}`,
+    `${SESSION_COOKIE}=${encodeURIComponent(sessionToken(token))}`,
     "Path=/",
     "HttpOnly",
     "SameSite=Strict",
@@ -104,7 +116,10 @@ export function clearedCookie(): string {
 }
 
 export function isSecureRequest(req: IncomingMessage): boolean {
-  return req.headers["x-forwarded-proto"] === "https";
+  const forwarded = req.headers["x-forwarded-proto"];
+  const proto = typeof forwarded === "string" ? forwarded.split(",")[0].trim().toLowerCase() : "";
+  if (proto === "https") return true;
+  return "encrypted" in req.socket && Boolean(req.socket.encrypted);
 }
 
 /**
@@ -122,6 +137,16 @@ export function verifyWebhookSignature(
   const expected = createHmac("sha256", secret).update(raw).digest();
   const actual = Buffer.from(provided, "hex");
   return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
+
+function escapeHtml(value: string): string {
+  return value.replace(/[&<>"']/g, (ch) => ({
+    "&": "&amp;",
+    "<": "&lt;",
+    ">": "&gt;",
+    '"': "&quot;",
+    "'": "&#39;",
+  }[ch] ?? ch));
 }
 
 export function loginPage(error?: string): string {
@@ -150,7 +175,7 @@ export function loginPage(error?: string): string {
     <label for="token">Access token</label>
     <input id="token" name="token" type="password" autocomplete="current-password" autofocus required>
     <button type="submit">Sign in</button>
-    ${error ? `<div class="error">${error}</div>` : ""}
+    ${error ? `<div class="error">${escapeHtml(error)}</div>` : ""}
   </form>
 </body>
 </html>`;

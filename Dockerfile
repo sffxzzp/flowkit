@@ -1,25 +1,31 @@
 # syntax=docker/dockerfile:1
-FROM oven/bun:1.4-slim
+ARG WITH_PYTHON=1
+ARG WITH_GO=1
+
+FROM golang:1.24-bookworm AS go-src
+
+FROM oven/bun:1.4-slim AS base-0
+FROM oven/bun:1.4-slim AS base-1
+COPY --from=go-src /usr/local/go /usr/local/go
+ENV PATH="/usr/local/go/bin:${PATH}"
+
+FROM base-${WITH_GO}
+ARG WITH_PYTHON=1
+ARG WITH_GO=1
 
 ENV DEBIAN_FRONTEND=noninteractive
 
-# bash for shell steps, python3 for python steps, curl/jq/git for scripts
+# bash for shell steps, curl/jq/git/gosu, and optional python3 toolchain
 RUN apt-get update \
     && apt-get install -y --no-install-recommends \
-        python3 \
-        python3-venv \
-        python3-pip \
         bash \
         curl \
         jq \
         git \
         gosu \
         ca-certificates \
+        $( [ "$WITH_PYTHON" = "1" ] && echo "python3 python3-venv python3-pip" ) \
     && rm -rf /var/lib/apt/lists/*
-
-# Go toolchain for `language: "go"` steps
-COPY --from=golang:1.24-bookworm /usr/local/go /usr/local/go
-ENV PATH="/usr/local/go/bin:${PATH}"
 
 WORKDIR /app
 

@@ -3,21 +3,26 @@ import { createServer } from "node:http";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, relative, resolve, sep } from "node:path";
-import { after, before, test } from "node:test";
-import { openEnvironment, loadEnvironmentWorkflows } from "../src/runtime/environments.ts";
+import { afterAll, beforeAll, test } from "bun:test";
+import { drainDispatchedRuns } from "../src/runtime/dispatch.ts";
+import { openEnvironment, loadEnvironmentWorkflows, type RuntimeEnv } from "../src/runtime/environments.ts";
 import { startApp } from "../src/server/app.ts";
 import { startScheduler } from "../src/runtime/scheduler.ts";
 
-const root = mkdtempSync(join(tmpdir(), "flowkit-integration-"));
-const dataDir = join(root, "data");
-const workflowsDir = join(root, "workflows");
-mkdirSync(dataDir, { recursive: true });
-mkdirSync(workflowsDir, { recursive: true });
-process.env.FLOWKIT_DATA_DIR = dataDir;
-process.env.FLOWKIT_WORKFLOWS = workflowsDir;
-
 const sdk = resolve(process.cwd(), "src/sdk/index.ts");
 const sleep = (ms: number) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
+
+let root = "";
+let dataDir = "";
+let workflowsDir = "";
+let prevDataDir: string | undefined;
+let prevWorkflowsDir: string | undefined;
+let entities: Record<"development" | "production", RuntimeEnv>;
+let feed: ReturnType<typeof createServer>;
+let feedPort = 0;
+let polls = 0;
+let app: ReturnType<typeof startApp>;
+let base = "";
 
 function workflowFile(name: string, config: string): void {
   writeFileSync(
@@ -72,17 +77,6 @@ const delayCode = `export default defineWorkflow({
   },
 });`;
 
-const entities = {
-  development: openEnvironment("development"),
-  production: openEnvironment("production"),
-};
-
-let feed: ReturnType<typeof createServer>;
-let feedPort = 0;
-let polls = 0;
-let app: ReturnType<typeof startApp>;
-let base = "";
-
 const json = async (path: string, init?: RequestInit): Promise<{ status: number; body: any }> => {
   const response = await fetch(base + path, {
     ...init,
@@ -92,7 +86,22 @@ const json = async (path: string, init?: RequestInit): Promise<{ status: number;
   return { status: response.status, body: text ? JSON.parse(text) : null };
 };
 
-before(async () => {
+beforeAll(async () => {
+  prevDataDir = process.env.FLOWKIT_DATA_DIR;
+  prevWorkflowsDir = process.env.FLOWKIT_WORKFLOWS;
+  root = mkdtempSync(join(tmpdir(), "flowkit-integration-"));
+  dataDir = join(root, "data");
+  workflowsDir = join(root, "workflows");
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(workflowsDir, { recursive: true });
+  process.env.FLOWKIT_DATA_DIR = dataDir;
+  process.env.FLOWKIT_WORKFLOWS = workflowsDir;
+
+  entities = {
+    development: openEnvironment("development"),
+    production: openEnvironment("production"),
+  };
+
   feed = createServer((_req, res) => {
     polls += 1;
     const items = polls === 1 ? [{ id: 1 }] : [{ id: 1 }, { id: 2 }];
@@ -164,12 +173,17 @@ before(async () => {
   base = `http://127.0.0.1:${app.port}`;
 });
 
-after(async () => {
+afterAll(async () => {
   await app?.close();
   feed?.close();
-  entities.development.store.close();
-  entities.production.store.close();
-  rmSync(root, { recursive: true, force: true });
+  await drainDispatchedRuns();
+  entities?.development.store.close();
+  entities?.production.store.close();
+  if (prevDataDir === undefined) delete process.env.FLOWKIT_DATA_DIR;
+  else process.env.FLOWKIT_DATA_DIR = prevDataDir;
+  if (prevWorkflowsDir === undefined) delete process.env.FLOWKIT_WORKFLOWS;
+  else process.env.FLOWKIT_WORKFLOWS = prevWorkflowsDir;
+  if (root) rmSync(root, { recursive: true, force: true });
 });
 
 test("production starts empty instead of seeding from workflow files", () => {
@@ -272,7 +286,28 @@ test("export and duplicate read the stored steps", async () => {
   await json("/api/workflows/probe-copy?env=development", { method: "DELETE" });
 });
 
-test("duplicate removes its file when the reload fails", async () => {
+test("created and duplicated workflows persist in SQLite without writing disk files", async () => {
+  const created = await json("/api/workflows?env=development", {
+    method: "POST",
+    body: JSON.stringify({ name: "sqlite-only", description: "no disk file", template: "blank" }),
+  });
+  assert.equal(created.status, 200);
+  assert.ok(!existsSync(join(workflowsDir, "sqlite-only.ts")));
+
+  await loadEnvironmentWorkflows(entities.development);
+  const reloaded = await json("/api/workflows/sqlite-only?env=development");
+  assert.equal(reloaded.status, 200);
+  assert.equal(reloaded.body.name, "sqlite-only");
+
+  // Deploying and clearing workflowsDir still keeps production intact!
+  const deployed = await json("/api/workflows/sqlite-only/deploy?env=development", { method: "POST" });
+  assert.equal(deployed.status, 200);
+  await loadEnvironmentWorkflows(entities.production);
+  const prod = await json("/api/workflows/sqlite-only?env=production");
+  assert.equal(prod.status, 200);
+
+  await json("/api/workflows/sqlite-only?env=development", { method: "DELETE" });
+
   const broken = join(workflowsDir, "broken.ts");
   writeFileSync(broken, "export default ;\n", "utf8");
   try {
@@ -283,6 +318,7 @@ test("duplicate removes its file when the reload fails", async () => {
     assert.equal(failed.status, 400);
     assert.match(failed.body.error, /could not be loaded/);
     assert.ok(!existsSync(join(workflowsDir, "probe-broken.ts")));
+    assert.equal((await json("/api/workflows/probe-broken?env=development")).status, 404);
   } finally {
     unlinkSync(broken);
   }
@@ -395,21 +431,24 @@ test("data stores hide the internal _sources namespace", () => {
   assert.ok(names.includes("visible"));
 });
 
-test("poll triggers prime, then emit new items", { timeout: 25_000 }, async () => {
+test("poll triggers prime, then emit new items", async () => {
   const scheduler = startScheduler({
     env: "development",
     store: entities.development.store,
     workflows: entities.development.workflows,
     log: () => undefined,
   });
-  await sleep(12_000);
-  scheduler.stop();
-  const runs = await json("/api/runs?env=development&workflow=poll");
-  assert.ok(runs.body.runs.length >= 1, `expected a poll run, saw ${runs.body.runs.length}`);
-  assert.equal(runs.body.runs[0].status, "succeeded");
-});
+  try {
+    await sleep(12_000);
+    const runs = await json("/api/runs?env=development&workflow=poll");
+    assert.ok(runs.body.runs.length >= 1, `expected a poll run, saw ${runs.body.runs.length}`);
+    assert.equal(runs.body.runs[0].status, "succeeded");
+  } finally {
+    scheduler.stop();
+  }
+}, 25_000);
 
-test("suspended runs resume through the scheduler", { timeout: 25_000 }, async () => {
+test("suspended runs resume through the scheduler", async () => {
   const scheduler = startScheduler({
     env: "development",
     store: entities.development.store,
@@ -417,21 +456,24 @@ test("suspended runs resume through the scheduler", { timeout: 25_000 }, async (
     dispatchTriggers: false,
     log: () => undefined,
   });
-  const started = await json("/api/workflows/delay/run?env=development", { method: "POST", body: "{}" });
-  assert.equal(started.status, 202);
-  await sleep(1200);
-  const suspended = await json(`/api/runs/${started.body.runId}?env=development`);
-  assert.equal(suspended.body.run.status, "suspended");
+  try {
+    const started = await json("/api/workflows/delay/run?env=development", { method: "POST", body: "{}" });
+    assert.equal(started.status, 202);
+    await sleep(1200);
+    const suspended = await json(`/api/runs/${started.body.runId}?env=development`);
+    assert.equal(suspended.body.run.status, "suspended");
 
-  let resumed: any;
-  for (let attempt = 0; attempt < 30; attempt += 1) {
-    resumed = await json(`/api/runs/${started.body.runId}?env=development`);
-    if (resumed.body.run.status !== "suspended") break;
-    await sleep(1000);
+    let resumed: any;
+    for (let attempt = 0; attempt < 30; attempt += 1) {
+      resumed = await json(`/api/runs/${started.body.runId}?env=development`);
+      if (resumed.body.run.status !== "suspended") break;
+      await sleep(1000);
+    }
+    assert.equal(resumed.body.run.status, "succeeded");
+  } finally {
+    scheduler.stop();
   }
-  assert.equal(resumed.body.run.status, "succeeded");
-  scheduler.stop();
-});
+}, 25_000);
 
 test("a suspended run can be cancelled", async () => {
   const started = await json("/api/workflows/delay/run?env=development", { method: "POST", body: "{}" });

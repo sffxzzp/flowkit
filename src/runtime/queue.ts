@@ -31,7 +31,7 @@ export class WorkflowQueue {
   }
 
   canAccept(): boolean {
-    return this.waiting.length < this.maxQueue;
+    return this.active < this.concurrency || this.waiting.length < this.maxQueue;
   }
 
   reject(): void {

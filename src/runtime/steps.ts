@@ -1,9 +1,16 @@
 import { readFileSync } from "node:fs";
 import { relative, resolve, sep } from "node:path";
-import type { StepContext, Trigger, Workflow, WorkflowStepDef } from "../sdk/types.ts";
+import type {
+  StepContext,
+  Trigger,
+  Workflow,
+  WorkflowStepDef,
+  WorkflowStepKind,
+} from "../sdk/types.ts";
 import { normalizeLanguage } from "./code/index.ts";
 import { workflowsDir } from "./paths.ts";
-import type { Store, StoredStep, WorkflowMeta } from "./store.ts";
+import { fromJson } from "./store/types.ts";
+import type { StepWriteInput, Store, StoredStep, WorkflowMeta } from "./store.ts";
 
 /** Inline code, or the contents of the step's script file. */
 export function sourceOf(def: WorkflowStepDef): string {
@@ -16,46 +23,52 @@ export function sourceOf(def: WorkflowStepDef): string {
   }
 }
 
+/** Convert declared workflow steps into database write payloads. */
+export function toSeedStepInputs(steps: WorkflowStepDef[]): StepWriteInput[] {
+  return steps.map((def) => {
+    const kind: WorkflowStepKind = def.kind ?? "code";
+    if (kind === "delay") {
+      return {
+        name: def.name,
+        kind: "delay",
+        language: "",
+        code: "",
+        delayMs: def.delayMs ?? 0,
+        condition: def.condition,
+      };
+    }
+    return {
+      name: def.name,
+      kind: "code",
+      language: normalizeLanguage(def.language ?? "node"),
+      code: sourceOf(def),
+      packages: def.packages ?? null,
+      env: def.env ?? null,
+      retries: def.retries,
+      timeoutMs: def.timeoutMs,
+      condition: def.condition,
+      continueOnError: def.continueOnError,
+    };
+  });
+}
+
 /** Replace the workflow body with one that runs `steps` in order. */
 export function applySteps(workflow: Workflow, steps: WorkflowStepDef[]): void {
   workflow.steps = steps;
-  workflow.declarative = workflow.declarative ?? steps.length > 0;
+  workflow.declarative = true;
   workflow.run = async ({ step }: StepContext) => {
     for (const def of steps) {
-      await step.code({ ...def });
+      if (def.kind === "delay") {
+        await step.delay(def.name, def.delayMs ?? 0, { condition: def.condition });
+      } else {
+        await step.code({ ...def, language: def.language ?? "node" });
+      }
     }
   };
 }
 
 /**
- * Put a declarative workflow's steps in the database (first run only, so edits
- * made in the UI survive restarts, including deleted steps) and point the
- * workflow at the stored ones.
- */
-export function syncWorkflowSteps(store: Store, workflow: Workflow): void {
-  const declared = workflow.steps ?? [];
-  if (workflow.declarative && declared.length > 0 && !store.isWorkflowSeeded(workflow.name)) {
-    store.seedWorkflowSteps(
-      workflow.name,
-      declared.map((def) => ({
-        name: def.name,
-        language: normalizeLanguage(def.language),
-        code: sourceOf(def),
-        retries: def.retries,
-        timeoutMs: def.timeoutMs,
-        condition: def.condition,
-        continueOnError: def.continueOnError,
-      }))
-    );
-  }
-  if (workflow.declarative) {
-    applySteps(workflow, readSteps(store, workflow.name));
-  }
-}
-
-/**
- * Apply stored metadata (description, triggers, settings) on top of the file
- * definition. Nulls mean "keep whatever the file declared".
+ * Apply stored metadata overrides onto a disk code-first workflow.
  */
 export function applyMeta(workflow: Workflow, meta: WorkflowMeta | undefined): void {
   if (!meta) return;
@@ -67,29 +80,69 @@ export function applyMeta(workflow: Workflow, meta: WorkflowMeta | undefined): v
   if (meta.syncResponse !== null) workflow.syncResponse = meta.syncResponse;
 }
 
+/** Build a declarative Workflow completely from SQLite rows (no disk file needed). */
+export function workflowFromStore(store: Store, meta: WorkflowMeta): Workflow {
+  const steps = readSteps(store, meta.workflow);
+  const workflow: Workflow = {
+    name: meta.workflow,
+    description: meta.description ?? undefined,
+    triggers: meta.triggers.length > 0 ? meta.triggers : [{ type: "manual" }],
+    timeoutMs: meta.timeoutMs ?? undefined,
+    concurrency: meta.concurrency ?? undefined,
+    maxQueue: meta.maxQueue ?? undefined,
+    syncResponse: meta.syncResponse ?? undefined,
+    source: meta.source ?? undefined,
+    declarative: true,
+    steps,
+    run: async () => undefined,
+  };
+  applySteps(workflow, steps);
+  return workflow;
+}
+
 /** Steps exactly as stored, used by publish snapshots and version writes. */
 export function storedSteps(store: Store, workflow: string): StoredStep[] {
-  return store.listWorkflowSteps(workflow).map((row) => ({
-    name: row.name,
-    language: row.language,
-    code: row.code,
-    retries: row.retries,
-    timeoutMs: row.timeout_ms,
-    condition: row.condition,
-    continueOnError: Boolean(row.continue_on_error),
-  }));
+  return store.listWorkflowSteps(workflow).map((row) => {
+    const kind = (row.kind === "delay" ? "delay" : "code") as WorkflowStepKind;
+    return {
+      name: row.name,
+      kind,
+      language: row.language,
+      code: row.code,
+      delayMs: row.delay_ms,
+      packages: fromJson<string[]>(row.packages) ?? null,
+      env: fromJson<Record<string, string>>(row.env) ?? null,
+      retries: row.retries,
+      timeoutMs: row.timeout_ms,
+      condition: row.condition,
+      continueOnError: Boolean(row.continue_on_error),
+    };
+  });
 }
 
 export function readSteps(store: Store, workflow: string): WorkflowStepDef[] {
-  return storedSteps(store, workflow).map((step) => ({
-    name: step.name,
-    language: step.language as WorkflowStepDef["language"],
-    code: step.code,
-    retries: step.retries ?? undefined,
-    timeoutMs: step.timeoutMs ?? undefined,
-    condition: step.condition ?? undefined,
-    continueOnError: step.continueOnError,
-  }));
+  return storedSteps(store, workflow).map((step) => {
+    if (step.kind === "delay") {
+      return {
+        name: step.name,
+        kind: "delay",
+        delayMs: step.delayMs ?? 0,
+        condition: step.condition ?? undefined,
+      };
+    }
+    return {
+      name: step.name,
+      kind: "code",
+      language: (step.language || "node") as WorkflowStepDef["language"],
+      code: step.code,
+      packages: step.packages ?? undefined,
+      env: step.env ?? undefined,
+      retries: step.retries ?? undefined,
+      timeoutMs: step.timeoutMs ?? undefined,
+      condition: step.condition ?? undefined,
+      continueOnError: step.continueOnError,
+    };
+  });
 }
 
 /** Effective workflow metadata, excluding version bookkeeping fields. */
@@ -104,13 +157,13 @@ export function metaSnapshot(
     concurrency: workflow.concurrency ?? null,
     maxQueue: workflow.maxQueue ?? null,
     syncResponse: workflow.syncResponse ?? null,
+    source: workflow.source ?? null,
   };
 }
 
 /**
  * Generate a standalone workflow module from the stored definition. This is
- * what "Export .ts" and "Duplicate" write, and it is intentionally plain
- * JSON-shaped TS so it can be reviewed and committed.
+ * what "Export .ts" writes, intentionally plain JSON-shaped TS.
  */
 export function workflowSourceFor(
   workflow: Workflow,
@@ -143,11 +196,22 @@ export function workflowSource(input: {
     name: input.name,
     triggers: input.triggers,
     steps: input.steps.map((step) => {
+      if (step.kind === "delay") {
+        const out: Record<string, unknown> = {
+          name: step.name,
+          kind: "delay",
+          delayMs: step.delayMs ?? 0,
+        };
+        if (step.condition) out.condition = step.condition;
+        return out;
+      }
       const out: Record<string, unknown> = {
         name: step.name,
-        language: step.language,
+        language: step.language ?? "node",
         code: step.code ?? "",
       };
+      if (step.packages && step.packages.length > 0) out.packages = step.packages;
+      if (step.env && Object.keys(step.env).length > 0) out.env = step.env;
       if (step.retries !== null && step.retries !== undefined) out.retries = step.retries;
       if (step.timeoutMs !== null && step.timeoutMs !== undefined) out.timeoutMs = step.timeoutMs;
       if (step.condition) out.condition = step.condition;
@@ -174,7 +238,8 @@ export function workflowSource(input: {
 
 /** Import specifier for the SDK entry, relative to the workflows directory. */
 function sdkImportPath(): string {
-  const specifier = relative(workflowsDir(), resolve(process.cwd(), "src/sdk/index.ts"));
+  const sdkEntry = resolve(import.meta.dirname, "..", "sdk", "index.ts");
+  const specifier = relative(workflowsDir(), sdkEntry);
   const portable = specifier.split(sep).join("/");
   return portable.startsWith(".") ? portable : `./${portable}`;
 }

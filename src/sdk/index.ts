@@ -33,8 +33,17 @@ export function defineWorkflow(config: WorkflowConfig): Workflow {
         throw new Error(`workflow "${config.name}": duplicate step "${step.name}"`);
       }
       names.add(step.name);
-      if (!step.code && !step.file) {
-        throw new Error(`workflow "${config.name}": step "${step.name}" needs code or file`);
+      if (step.kind === "delay") {
+        if (typeof step.delayMs !== "number" || !Number.isFinite(step.delayMs) || step.delayMs < 0) {
+          throw new Error(`workflow "${config.name}": delay step "${step.name}" needs delayMs >= 0`);
+        }
+      } else {
+        if (!step.language) {
+          throw new Error(`workflow "${config.name}": step "${step.name}" needs language`);
+        }
+        if (!step.code && !step.file) {
+          throw new Error(`workflow "${config.name}": step "${step.name}" needs code or file`);
+        }
       }
     }
   }
@@ -52,7 +61,11 @@ export function defineWorkflow(config: WorkflowConfig): Workflow {
 function stepsRunner(steps: WorkflowStepDef[]) {
   return async ({ step }: StepContext): Promise<void> => {
     for (const def of steps) {
-      await step.code({ ...def });
+      if (def.kind === "delay") {
+        await step.delay(def.name, def.delayMs ?? 0, { condition: def.condition });
+      } else {
+        await step.code({ ...def, language: def.language ?? "node" });
+      }
     }
   };
 }
@@ -92,4 +105,5 @@ export type {
   Workflow,
   WorkflowConfig,
   WorkflowStepDef,
+  WorkflowStepKind,
 } from "./types.ts";

@@ -2,19 +2,16 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { after, before, test } from "node:test";
+import { afterAll, beforeAll, test } from "bun:test";
 import { spawnSync } from "node:child_process";
 import { openEnvironment } from "../src/runtime/environments.ts";
 
-const root = mkdtempSync(join(tmpdir(), "flowkit-cli-"));
-const dataDir = join(root, "data");
-const workflowsDir = join(root, "workflows");
-mkdirSync(dataDir, { recursive: true });
-mkdirSync(workflowsDir, { recursive: true });
-process.env.FLOWKIT_DATA_DIR = dataDir;
-process.env.FLOWKIT_WORKFLOWS = workflowsDir;
-
 const sdk = resolve(process.cwd(), "src/sdk/index.ts");
+let root = "";
+let dataDir = "";
+let workflowsDir = "";
+let prevDataDir: string | undefined;
+let prevWorkflowsDir: string | undefined;
 
 function cli(args: string[]): { status: number | null; stdout: string; stderr: string } {
   const result = spawnSync(process.execPath, ["src/cli.ts", ...args], {
@@ -31,7 +28,17 @@ function cli(args: string[]): { status: number | null; stdout: string; stderr: s
   return { status: result.status, stdout: result.stdout, stderr: result.stderr };
 }
 
-before(() => {
+beforeAll(() => {
+  prevDataDir = process.env.FLOWKIT_DATA_DIR;
+  prevWorkflowsDir = process.env.FLOWKIT_WORKFLOWS;
+  root = mkdtempSync(join(tmpdir(), "flowkit-cli-"));
+  dataDir = join(root, "data");
+  workflowsDir = join(root, "workflows");
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(workflowsDir, { recursive: true });
+  process.env.FLOWKIT_DATA_DIR = dataDir;
+  process.env.FLOWKIT_WORKFLOWS = workflowsDir;
+
   writeFileSync(
     join(workflowsDir, "smoke.ts"),
     `import { defineWorkflow } from ${JSON.stringify(sdk)};\n\nexport default defineWorkflow({
@@ -44,8 +51,12 @@ before(() => {
   );
 });
 
-after(() => {
-  rmSync(root, { recursive: true, force: true });
+afterAll(() => {
+  if (prevDataDir === undefined) delete process.env.FLOWKIT_DATA_DIR;
+  else process.env.FLOWKIT_DATA_DIR = prevDataDir;
+  if (prevWorkflowsDir === undefined) delete process.env.FLOWKIT_WORKFLOWS;
+  else process.env.FLOWKIT_WORKFLOWS = prevWorkflowsDir;
+  if (root) rmSync(root, { recursive: true, force: true });
 });
 
 test("deploy records a note and actor, and --json is machine readable", () => {

@@ -1,11 +1,11 @@
 {
   "name": "flowkit",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
   "type": "module",
   "description": "Code-first automation runtime: workflows as TypeScript files, webhook + cron triggers, step logs, concurrency control.",
   "engines": {
-    "bun": ">=1.4.0"
+    "bun": ">=1.2.0"
   },
   "scripts": {
     "start": "bun src/cli.ts dev",
@@ -14,10 +14,10 @@
     "run": "bun src/cli.ts run",
     "logs": "bun src/cli.ts logs",
     "show": "bun src/cli.ts show",
-    "typecheck": "bunx tsc --noEmit",
+    "typecheck": "tsc --noEmit",
     "test": "bun test test/*.test.ts",
-    "test:ui": "bunx playwright test -c test/ui/playwright.config.ts",
-    "build:ui": "bunx esbuild src/ui/editor-src.js --bundle --minify --format=iife --outfile=src/ui/vendor/codemirror.js"
+    "test:ui": "playwright test -c test/ui/playwright.config.ts",
+    "build:ui": "bun build src/ui/editor-src.js --minify --format=iife --outfile=src/ui/vendor/codemirror.js"
   },
   "dependencies": {
     "croner": "^9.1.0"
@@ -31,7 +31,6 @@
     "@playwright/test": "^1.65.2",
     "@types/node": "^24.10.1",
     "codemirror": "^6.0.2",
-    "esbuild": "^0.28.2",
     "typescript": "^5.9.3"
   }
 }

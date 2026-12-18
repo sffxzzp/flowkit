@@ -1,9 +1,13 @@
-import { copyFileSync, existsSync, readFileSync, rmSync } from "node:fs";
+import { copyFileSync, existsSync, readFileSync, renameSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { DatabaseSync } from "node:sqlite";
-import { Cron } from "croner";
+import { Database } from "bun:sqlite";
 import type { Event, Workflow } from "./sdk/types.ts";
-import { dispatch, newEventId, setGlobalRunLimit } from "./runtime/dispatch.ts";
+import {
+  dispatch,
+  drainDispatchedRuns,
+  newEventId,
+  setGlobalRunLimit,
+} from "./runtime/dispatch.ts";
 import {
   DEFAULT_ENV,
   ENVIRONMENTS,
@@ -15,34 +19,66 @@ import {
   type EnvName,
   type RuntimeEnv,
 } from "./runtime/environments.ts";
-import { startMaintenance } from "./runtime/maintenance.ts";
 import { createEmitter } from "./runtime/emit.ts";
+import { startMaintenance } from "./runtime/maintenance.ts";
 import { dataDir, workflowsDir } from "./runtime/paths.ts";
 import { deployWorkflow, PublishError, rollbackWorkflow } from "./runtime/publish.ts";
 import { recoverUnfinishedRuns } from "./runtime/recovery.ts";
-import { execute, type RunResult } from "./runtime/runner.ts";
-import { startScheduler, type SchedulerHandle } from "./runtime/scheduler.ts";
+import { type RunResult } from "./runtime/runner.ts";
+import { cronNextRuns, startScheduler, type SchedulerHandle } from "./runtime/scheduler.ts";
 import { readSteps, workflowSourceFor } from "./runtime/steps.ts";
 import { webhookPath } from "./runtime/webhooks.ts";
 import { startApp } from "./server/app.ts";
 
-function loadEnv(): void {
-  if (!existsSync(".env")) return;
-  const loader = (process as unknown as { loadEnvFile?: (path?: string) => void }).loadEnvFile;
-  if (loader) loader.call(process, ".env");
+function parseEnvFlag(args: string[], fallback: EnvName = DEFAULT_ENV): {
+  env: EnvName;
+  rest: string[];
+  explicit: boolean;
+} {
+  const idx = args.indexOf("--env");
+  if (idx !== -1) {
+    const raw = args[idx + 1];
+    if (!raw || raw.startsWith("--") || !isEnvName(raw)) {
+      throw new Error(
+        `invalid --env ${JSON.stringify(raw ?? "")}: use one of ${ENVIRONMENTS.join(", ")}`
+      );
+    }
+    return {
+      env: raw,
+      rest: [...args.slice(0, idx), ...args.slice(idx + 2)],
+      explicit: true,
+    };
+  }
+  const fromEnv = process.env.FLOWKIT_ENV?.trim();
+  if (fromEnv) {
+    if (!isEnvName(fromEnv)) {
+      throw new Error(
+        `invalid FLOWKIT_ENV ${JSON.stringify(fromEnv)}: use one of ${ENVIRONMENTS.join(", ")}`
+      );
+    }
+    return { env: fromEnv, rest: args, explicit: false };
+  }
+  return { env: fallback, rest: args, explicit: false };
 }
 
-function envArg(args: string[], fallback: EnvName = DEFAULT_ENV): EnvName {
-  const index = args.indexOf("--env");
-  const raw = index === -1 ? process.env.FLOWKIT_ENV : args[index + 1];
-  if (raw && isEnvName(raw)) return raw;
-  return fallback;
+function flagValue(args: string[], flag: string): string | undefined {
+  const index = args.indexOf(flag);
+  if (index === -1) return undefined;
+  return args[index + 1];
 }
 
-function withoutEnvArgs(args: string[]): string[] {
-  const index = args.indexOf("--env");
-  if (index === -1) return args;
-  return [...args.slice(0, index), ...args.slice(index + 2)];
+function stripFlags(args: string[], valuedFlags: string[], boolFlags: string[] = []): string[] {
+  const out: string[] = [];
+  for (let i = 0; i < args.length; i += 1) {
+    const arg = args[i];
+    if (valuedFlags.includes(arg)) {
+      i += 1;
+      continue;
+    }
+    if (boolFlags.includes(arg)) continue;
+    out.push(arg);
+  }
+  return out;
 }
 
 function describeTrigger(trigger: Workflow["triggers"][number], env: EnvName): string {
@@ -52,7 +88,7 @@ function describeTrigger(trigger: Workflow["triggers"][number], env: EnvName): s
     case "cron": {
       let next: Date | null = null;
       try {
-        next = new Cron(trigger.schedule, { paused: true, timezone: trigger.timezone }).nextRun();
+        next = cronNextRuns(trigger.schedule, trigger.timezone, 1)[0] ?? null;
       } catch {
         next = null;
       }
@@ -76,7 +112,7 @@ function printWorkflows(env: RuntimeEnv): void {
   }
   for (const workflow of env.workflows) {
     console.log(`\n${workflow.name}${workflow.description ? ` — ${workflow.description}` : ""}`);
-    console.log(`  source: ${workflow.source}`);
+    console.log(`  source: ${workflow.source ?? "sqlite"}`);
     for (const trigger of workflow.triggers) {
       console.log(`  trigger: ${describeTrigger(trigger, env.name)}`);
     }
@@ -98,7 +134,7 @@ function emitterFor(env: RuntimeEnv): (name: string, payload: unknown) => string
   return createEmitter(env);
 }
 
-async function runManually(
+async function runLocally(
   env: RuntimeEnv,
   workflow: Workflow,
   payload: unknown
@@ -111,7 +147,32 @@ async function runManually(
     headers: {},
     query: {},
   };
-  return execute(env.store, workflow, event, { env: env.name, emit: emitterFor(env) });
+  const queued = dispatch(env.store, workflow, event, {
+    env: env.name,
+    emit: emitterFor(env),
+  });
+  if (!queued) throw new Error("queue is full");
+  const result = await queued.done;
+  await drainDispatchedRuns();
+  return result;
+}
+
+async function remoteCall(
+  remote: string,
+  path: string,
+  method: string,
+  body?: unknown
+): Promise<{ ok: boolean; status: number; text: string }> {
+  const token = process.env.FLOWKIT_TOKEN?.trim();
+  const response = await fetch(`${remote.replace(/\/$/, "")}${path}`, {
+    method,
+    headers: {
+      "content-type": "application/json",
+      ...(token ? { authorization: `Bearer ${token}` } : {}),
+    },
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  return { ok: response.ok, status: response.status, text: await response.text() };
 }
 
 async function commandList(): Promise<void> {
@@ -125,14 +186,35 @@ async function commandList(): Promise<void> {
 }
 
 async function commandRun(args: string[]): Promise<void> {
-  const name = withoutEnvArgs(args).find((arg) => !arg.startsWith("--"));
+  const { env: envName, rest } = parseEnvFlag(args);
+  const positional = stripFlags(rest, ["--event", "--file"]);
+  const name = positional[0];
   if (!name) {
     console.error("usage: run <workflow> [--event '<json>'] [--file path] [--env development|production]");
     process.exitCode = 1;
     return;
   }
 
-  const env = await openRuntime(envArg(args));
+  const eventRaw = flagValue(rest, "--event");
+  const filePath = flagValue(rest, "--file");
+  let payload: unknown = { manual: true };
+  if (rest.includes("--event")) {
+    if (!eventRaw) {
+      console.error("--event needs a JSON value");
+      process.exitCode = 1;
+      return;
+    }
+    payload = JSON.parse(eventRaw);
+  } else if (rest.includes("--file")) {
+    if (!filePath) {
+      console.error("--file needs a path");
+      process.exitCode = 1;
+      return;
+    }
+    payload = JSON.parse(readFileSync(filePath, "utf8"));
+  }
+
+  const env = await openRuntime(envName);
   const workflow = env.workflows.find((candidate) => candidate.name === name);
   if (!workflow) {
     console.error(
@@ -143,46 +225,24 @@ async function commandRun(args: string[]): Promise<void> {
     return;
   }
 
-  const eventFlag = args.indexOf("--event");
-  const fileFlag = args.indexOf("--file");
-  let payload: unknown = { manual: true };
-  if (eventFlag !== -1) {
-    const raw = args[eventFlag + 1];
-    if (!raw) {
-      console.error("--event needs a JSON value");
-      env.store.close();
-      process.exitCode = 1;
-      return;
-    }
-    payload = JSON.parse(raw);
-  } else if (fileFlag !== -1) {
-    const path = args[fileFlag + 1];
-    if (!path) {
-      console.error("--file needs a path");
-      env.store.close();
-      process.exitCode = 1;
-      return;
-    }
-    payload = JSON.parse(readFileSync(path, "utf8"));
+  try {
+    const result = await runLocally(env, workflow, payload);
+    console.log(`\n${result.status.toUpperCase()} ${result.id} (${result.durationMs}ms)`);
+    if (result.error) console.log(`error: ${result.error}`);
+    console.log(`exports: ${JSON.stringify(result.exports, null, 2)}`);
+    if (result.status === "failed" || result.status === "timed_out") process.exitCode = 1;
+  } finally {
+    env.store.close();
   }
-
-  const result = await runManually(env, workflow, payload);
-  env.store.close();
-
-  console.log(`\n${result.status.toUpperCase()} ${result.id} (${result.durationMs}ms)`);
-  if (result.error) console.log(`error: ${result.error}`);
-  console.log(`exports: ${JSON.stringify(result.exports, null, 2)}`);
-  if (result.status === "failed" || result.status === "timed_out") process.exitCode = 1;
 }
 
 async function commandLogs(args: string[]): Promise<void> {
-  const clean = withoutEnvArgs(args);
-  const workflowFlag = clean.indexOf("--workflow");
-  const limitFlag = clean.indexOf("--limit");
-  const workflow = workflowFlag === -1 ? undefined : clean[workflowFlag + 1];
-  const limit = limitFlag === -1 ? 20 : Number(clean[limitFlag + 1] ?? 20);
+  const { env: envName, rest } = parseEnvFlag(args);
+  const workflow = flagValue(rest, "--workflow");
+  const limitRaw = flagValue(rest, "--limit");
+  const limit = limitRaw !== undefined ? Number(limitRaw) : 20;
 
-  const env = await openRuntime(envArg(args));
+  const env = await openRuntime(envName);
   const runs = env.store.searchRuns({ workflow, limit: Number.isFinite(limit) ? limit : 20 });
   env.store.close();
 
@@ -201,13 +261,14 @@ async function commandLogs(args: string[]): Promise<void> {
 }
 
 async function commandShow(args: string[]): Promise<void> {
-  const id = withoutEnvArgs(args)[0];
+  const { env: envName, rest, explicit } = parseEnvFlag(args);
+  const id = rest[0];
   if (!id) {
     console.error("usage: show <runId> [--env development|production]");
     process.exitCode = 1;
     return;
   }
-  const candidates = args.includes("--env") ? [envArg(args)] : [...ENVIRONMENTS];
+  const candidates = explicit ? [envName] : [...ENVIRONMENTS];
   for (const name of candidates) {
     const env = await openRuntime(name);
     const detail = env.store.getRun(id);
@@ -222,7 +283,8 @@ async function commandShow(args: string[]): Promise<void> {
 }
 
 async function commandResume(args: string[]): Promise<void> {
-  const envs = args.includes("--env") ? [envArg(args)] : [...ENVIRONMENTS];
+  const { env: envName, explicit } = parseEnvFlag(args);
+  const envs = explicit ? [envName] : [...ENVIRONMENTS];
   for (const name of envs) {
     const env = await openRuntime(name);
     const result = recoverUnfinishedRuns(
@@ -235,6 +297,7 @@ async function commandResume(args: string[]): Promise<void> {
       `[${name}] resumed ${result.resumed.length}, requeued ${result.requeued.length}, failed ${result.failed.length}`
     );
     const outcomes = await Promise.allSettled(result.pending);
+    await drainDispatchedRuns();
     for (const outcome of outcomes) {
       if (outcome.status === "fulfilled") {
         const value = outcome.value as { id: string; status: string; durationMs: number };
@@ -247,27 +310,45 @@ async function commandResume(args: string[]): Promise<void> {
   }
 }
 
-function flagValue(args: string[], flag: string): string | undefined {
-  const index = args.indexOf(flag);
-  if (index === -1) return undefined;
-  return args[index + 1];
-}
-
 async function commandDeploy(args: string[]): Promise<void> {
-  const name = withoutEnvArgs(args).find((arg) => !arg.startsWith("--"));
+  const { rest } = parseEnvFlag(args);
+  const positional = stripFlags(rest, ["--note", "--url"], ["--json"]);
+  const name = positional[0];
   if (!name) {
-    console.error("usage: deploy <workflow> [--note text] [--json]");
+    console.error("usage: deploy <workflow> [--note text] [--json] [--url http://host:3000]");
     process.exitCode = 1;
     return;
   }
-  const note = flagValue(args, "--note");
+  const note = flagValue(rest, "--note");
+  const remote = flagValue(rest, "--url") ?? process.env.FLOWKIT_URL;
+  if (remote) {
+    const res = await remoteCall(
+      remote,
+      `/api/workflows/${encodeURIComponent(name)}/deploy?env=development`,
+      "POST",
+      { note }
+    );
+    if (!res.ok) {
+      console.error(res.text);
+      process.exitCode = 1;
+      return;
+    }
+    const parsed = JSON.parse(res.text) as { version: number };
+    if (rest.includes("--json")) {
+      console.log(JSON.stringify({ ok: true, workflow: name, version: parsed.version, note: note ?? null }));
+    } else {
+      console.log(`deployed ${name} to production as version ${parsed.version}`);
+    }
+    return;
+  }
+
   const actor = process.env.FLOWKIT_ACTOR?.trim() || "local";
   migrateLegacyData();
   const dev = await openRuntime("development");
   const prod = await openRuntime("production");
   try {
     const version = deployWorkflow({ development: dev, production: prod }, name, { note, actor });
-    if (args.includes("--json")) {
+    if (rest.includes("--json")) {
       console.log(JSON.stringify({ ok: true, workflow: name, version, actor, note: note ?? null }));
     } else {
       console.log(`deployed ${name} to production as version ${version}`);
@@ -282,14 +363,33 @@ async function commandDeploy(args: string[]): Promise<void> {
 }
 
 async function commandRollback(args: string[]): Promise<void> {
-  const clean = withoutEnvArgs(args);
-  const name = clean[0];
-  const version = Number(clean[1]);
-  if (!name || !Number.isFinite(version)) {
-    console.error("usage: rollback <workflow> <version>");
+  const { rest } = parseEnvFlag(args);
+  const positional = stripFlags(rest, ["--url"]);
+  const name = positional[0];
+  const version = Number(positional[1]);
+  if (!name || !Number.isInteger(version) || version < 1) {
+    console.error("usage: rollback <workflow> <version> [--url http://host:3000]");
     process.exitCode = 1;
     return;
   }
+
+  const remote = flagValue(rest, "--url") ?? process.env.FLOWKIT_URL;
+  if (remote) {
+    const res = await remoteCall(
+      remote,
+      `/api/workflows/${encodeURIComponent(name)}/rollback?env=production`,
+      "POST",
+      { version }
+    );
+    if (!res.ok) {
+      console.error(res.text);
+      process.exitCode = 1;
+      return;
+    }
+    console.log(`rolled ${name} back to version ${version}`);
+    return;
+  }
+
   migrateLegacyData();
   const prod = await openRuntime("production");
   const dev = await openRuntime("development");
@@ -306,10 +406,9 @@ async function commandRollback(args: string[]): Promise<void> {
 }
 
 async function commandEvents(args: string[]): Promise<void> {
-  const clean = withoutEnvArgs(args);
-  const workflowFlag = clean.indexOf("--workflow");
-  const workflow = workflowFlag === -1 ? undefined : clean[workflowFlag + 1];
-  const env = await openRuntime(envArg(args));
+  const { env: envName, rest } = parseEnvFlag(args);
+  const workflow = flagValue(rest, "--workflow");
+  const env = await openRuntime(envName);
   const events = env.store.listEvents({ workflow, limit: 30 });
   env.store.close();
   if (events.length === 0) {
@@ -326,68 +425,73 @@ async function commandEvents(args: string[]): Promise<void> {
 }
 
 async function commandReplay(args: string[]): Promise<void> {
-  const id = withoutEnvArgs(args)[0];
+  const { env: envName, rest } = parseEnvFlag(args);
+  const id = rest[0];
   if (!id) {
     console.error("usage: replay <runId|eventId> [--env development|production]");
     process.exitCode = 1;
     return;
   }
-  const env = await openRuntime(envArg(args));
-  const run = env.store.getRun(id);
-  const stored = run ? undefined : env.store.getEvent(id);
-  const workflowName = run?.run.workflow ?? stored?.workflow;
-  if (!workflowName) {
-    console.error(`run or event ${id} not found`);
+  const env = await openRuntime(envName);
+  try {
+    const run = env.store.getRun(id);
+    const stored = run ? undefined : env.store.getEvent(id);
+    const workflowName = run?.run.workflow ?? stored?.workflow;
+    if (!workflowName) {
+      console.error(`run or event ${id} not found`);
+      process.exitCode = 1;
+      return;
+    }
+    const workflow = env.workflows.find((candidate) => candidate.name === workflowName);
+    if (!workflow) {
+      console.error(`workflow "${workflowName}" no longer exists`);
+      process.exitCode = 1;
+      return;
+    }
+    let event: Event;
+    if (run) {
+      event = JSON.parse(run.run.event ?? "null") as Event;
+      event = { ...event, id: newEventId("evt_replay"), at: new Date().toISOString() };
+    } else {
+      event = {
+        id: newEventId("evt_replay"),
+        type: (stored?.trigger ?? "manual") as Event["type"],
+        at: new Date().toISOString(),
+        payload: stored?.payload ?? null,
+        headers: stored?.headers ?? {},
+        query: stored?.query ?? {},
+        method: stored?.method ?? undefined,
+        path: stored?.path ?? undefined,
+        url: stored?.url ?? undefined,
+        name: stored?.name ?? undefined,
+      };
+    }
+    const queued = dispatch(env.store, workflow, event, {
+      env: env.name,
+      emit: emitterFor(env),
+    });
+    if (!queued) {
+      console.error("queue is full");
+      process.exitCode = 1;
+      return;
+    }
+    const result = await queued.done;
+    await drainDispatchedRuns();
+    console.log(`${result.status.toUpperCase()} ${result.id} (${result.durationMs}ms)`);
+  } finally {
     env.store.close();
-    process.exitCode = 1;
-    return;
   }
-  const workflow = env.workflows.find((candidate) => candidate.name === workflowName);
-  if (!workflow) {
-    console.error(`workflow "${workflowName}" no longer exists`);
-    env.store.close();
-    process.exitCode = 1;
-    return;
-  }
-  let event: Event;
-  if (run) {
-    event = JSON.parse(run.run.event ?? "null") as Event;
-    event = { ...event, id: newEventId("evt_replay"), at: new Date().toISOString() };
-  } else {
-    event = {
-      id: newEventId("evt_replay"),
-      type: (stored?.trigger ?? "manual") as Event["type"],
-      at: new Date().toISOString(),
-      payload: stored?.payload ?? null,
-      headers: stored?.headers ?? {},
-      query: stored?.query ?? {},
-      method: stored?.method ?? undefined,
-      name: stored?.name ?? undefined,
-    };
-  }
-  const queued = dispatch(env.store, workflow, event, {
-    env: env.name,
-    emit: emitterFor(env),
-  });
-  if (!queued) {
-    console.error("queue is full");
-    env.store.close();
-    process.exitCode = 1;
-    return;
-  }
-  const result = await queued.done;
-  env.store.close();
-  console.log(`${result.status.toUpperCase()} ${result.id} (${result.durationMs}ms)`);
 }
 
 async function commandExport(args: string[]): Promise<void> {
-  const name = withoutEnvArgs(args)[0];
+  const { env: envName, rest } = parseEnvFlag(args);
+  const name = rest[0];
   if (!name) {
     console.error("usage: export <workflow>");
     process.exitCode = 1;
     return;
   }
-  const env = await openRuntime(envArg(args));
+  const env = await openRuntime(envName);
   const workflow = env.workflows.find((candidate) => candidate.name === name);
   if (!workflow) {
     console.error(`unknown workflow "${name}" in ${env.name}`);
@@ -401,9 +505,10 @@ async function commandExport(args: string[]): Promise<void> {
 }
 
 async function commandSecrets(args: string[]): Promise<void> {
-  const clean = withoutEnvArgs(args);
+  const { env: envName, rest } = parseEnvFlag(args);
+  const clean = stripFlags(rest, ["--to"], ["--overwrite"]);
   const action = clean[0] ?? "list";
-  const env = await openRuntime(envArg(args));
+  const env = await openRuntime(envName);
   try {
     if (action === "list") {
       const secrets = env.store.listSecrets();
@@ -416,6 +521,11 @@ async function commandSecrets(args: string[]): Promise<void> {
       const value = clean[2];
       if (!name || value === undefined) {
         console.error("usage: secrets set NAME VALUE");
+        process.exitCode = 1;
+        return;
+      }
+      if (name.startsWith("FLOWKIT_")) {
+        console.error("secret names starting with FLOWKIT_ are reserved");
         process.exitCode = 1;
         return;
       }
@@ -435,19 +545,17 @@ async function commandSecrets(args: string[]): Promise<void> {
       return;
     }
     if (action === "copy") {
-      const to = flagValue(args, "--to");
+      const to = flagValue(rest, "--to");
       if (!to || !isEnvName(to) || to === env.name) {
         console.error("usage: secrets copy --to development|production [--overwrite] [--env name]");
         process.exitCode = 1;
         return;
       }
-      // Each environment is its own database, so copy by writing into the
-      // target store rather than re-labelling rows in the source file.
       const target = openEnvironment(to);
       try {
         const copied = target.store.importSecrets(
           env.store.getSecrets(),
-          args.includes("--overwrite")
+          rest.includes("--overwrite")
         );
         console.log(`copied ${copied} secret(s) ${env.name} → ${to}`);
       } finally {
@@ -464,25 +572,34 @@ async function commandSecrets(args: string[]): Promise<void> {
 
 async function commandBackup(args: string[]): Promise<void> {
   migrateLegacyData();
-  const env = await openRuntime(envArg(args));
-  const target = withoutEnvArgs(args)[0] ?? join(dataDir(), `backup-${env.name}.db`);
-  env.store.db.exec(`VACUUM INTO '${target.replace(/'/g, "''")}'`);
-  env.store.close();
+  const { env: envName, rest } = parseEnvFlag(args);
+  const env = await openRuntime(envName);
+  const target = rest[0] ?? join(dataDir(), `backup-${env.name}.db`);
+  const tmp = `${target}.tmp-${Date.now()}`;
+  try {
+    env.store.db.exec(`VACUUM INTO '${tmp.replace(/'/g, "''")}'`);
+    renameSync(tmp, target);
+  } catch (err) {
+    if (existsSync(tmp)) rmSync(tmp, { force: true });
+    throw err;
+  } finally {
+    env.store.close();
+  }
   console.log(`wrote ${target}`);
 }
 
 /** Validate a SQLite backup before replacing the live database. */
 function validateBackup(file: string): void {
   if (!existsSync(file)) throw new Error(`backup not found: ${file}`);
-  const db = new DatabaseSync(file, { readOnly: true });
+  const db = new Database(file, { readonly: true });
   try {
-    const integrity = db.prepare("PRAGMA integrity_check").get() as { integrity_check?: string };
+    const integrity = db.query<{ integrity_check?: string }, []>("PRAGMA integrity_check").get();
     if (!integrity || integrity.integrity_check !== "ok") {
       throw new Error(`integrity check failed: ${JSON.stringify(integrity)}`);
     }
     const rows = db
-      .prepare("SELECT name FROM sqlite_master WHERE type = 'table'")
-      .all() as unknown as { name: string }[];
+      .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'table'")
+      .all();
     const tables = new Set(rows.map((row) => row.name));
     for (const required of ["runs", "workflow_steps", "secrets", "settings"]) {
       if (!tables.has(required)) throw new Error(`backup is missing table "${required}"`);
@@ -493,13 +610,13 @@ function validateBackup(file: string): void {
 }
 
 async function commandRestore(args: string[]): Promise<void> {
-  const file = withoutEnvArgs(args)[0];
+  const { env: name, rest } = parseEnvFlag(args);
+  const file = rest[0];
   if (!file) {
     console.error("usage: restore <backup.db> [--env development|production]");
     process.exitCode = 1;
     return;
   }
-  const name = envArg(args);
   try {
     validateBackup(file);
     const target = envStorePath(name);
@@ -520,16 +637,17 @@ async function commandRestore(args: string[]): Promise<void> {
 }
 
 async function commandTrigger(args: string[]): Promise<void> {
-  const name = withoutEnvArgs(args).find((arg) => !arg.startsWith("--"));
+  const { env: envName, rest } = parseEnvFlag(args);
+  const positional = stripFlags(rest, ["--payload", "--url"]);
+  const name = positional[0];
   if (!name) {
     console.error("usage: trigger <workflow> [--payload '<json>'] [--env name] [--url http://host:3000]");
     process.exitCode = 1;
     return;
   }
-  const envName = envArg(args);
-  const rawPayload = flagValue(args, "--payload");
+  const rawPayload = flagValue(rest, "--payload");
   let payload: unknown = { manual: true };
-  if (rawPayload) {
+  if (rawPayload !== undefined) {
     try {
       payload = JSON.parse(rawPayload);
     } catch {
@@ -539,23 +657,16 @@ async function commandTrigger(args: string[]): Promise<void> {
     }
   }
 
-  const remote = flagValue(args, "--url") ?? process.env.FLOWKIT_URL;
+  const remote = flagValue(rest, "--url") ?? process.env.FLOWKIT_URL;
   if (remote) {
-    const token = process.env.FLOWKIT_TOKEN?.trim();
-    const response = await fetch(
-      `${remote.replace(/\/$/, "")}/api/workflows/${encodeURIComponent(name)}/trigger?env=${envName}`,
-      {
-        method: "POST",
-        headers: {
-          "content-type": "application/json",
-          ...(token ? { authorization: `Bearer ${token}` } : {}),
-        },
-        body: JSON.stringify({ payload }),
-      }
+    const res = await remoteCall(
+      remote,
+      `/api/workflows/${encodeURIComponent(name)}/trigger?env=${envName}`,
+      "POST",
+      { payload }
     );
-    const text = await response.text();
-    console.log(text);
-    if (!response.ok) process.exitCode = 1;
+    console.log(res.text);
+    if (!res.ok) process.exitCode = 1;
     return;
   }
 
@@ -567,10 +678,13 @@ async function commandTrigger(args: string[]): Promise<void> {
     process.exitCode = 1;
     return;
   }
-  const result = await runManually(env, workflow, payload);
-  env.store.close();
-  console.log(`${result.status.toUpperCase()} ${result.id} (${result.durationMs}ms)`);
-  if (result.status === "failed" || result.status === "timed_out") process.exitCode = 1;
+  try {
+    const result = await runLocally(env, workflow, payload);
+    console.log(`${result.status.toUpperCase()} ${result.id} (${result.durationMs}ms)`);
+    if (result.status === "failed" || result.status === "timed_out") process.exitCode = 1;
+  } finally {
+    env.store.close();
+  }
 }
 
 async function commandDev(): Promise<void> {
@@ -638,12 +752,23 @@ async function commandDev(): Promise<void> {
     }
   }
 
+  let shuttingDown = false;
   const shutdown = (): void => {
+    if (shuttingDown) return;
+    shuttingDown = true;
     console.log("\nshutting down (unfinished runs will resume on next start)");
     productionScheduler?.stop();
     developmentScheduler?.stop();
     maintenance.stop();
-    void app.close().finally(() => {
+    void Promise.race([
+      app.close().then(() =>
+        Promise.race([
+          drainDispatchedRuns(),
+          new Promise<void>((r) => setTimeout(r, 1_500)),
+        ])
+      ),
+      new Promise<void>((r) => setTimeout(r, 2_000)),
+    ]).finally(() => {
       for (const name of ENVIRONMENTS) envs[name].store.close();
       process.exit(0);
     });
@@ -664,8 +789,8 @@ usage:
   flowkit show <runId> [--env name]
   flowkit events [--workflow name] [--env name]
   flowkit replay <runId|eventId> [--env name]
-  flowkit deploy <workflow> [--note text] [--json]
-  flowkit rollback <workflow> <version>
+  flowkit deploy <workflow> [--note text] [--json] [--url http://host:3000]
+  flowkit rollback <workflow> <version> [--url http://host:3000]
   flowkit trigger <workflow> [--payload '<json>'] [--env name] [--url http://host:3000]
   flowkit export <workflow> [--env name]
   flowkit secrets [list|set NAME VALUE|delete NAME|copy --to env] [--env name]
@@ -682,69 +807,73 @@ env:
   FLOWKIT_ACTOR            name recorded on deploys (default local)
   FLOWKIT_MAX_ACTIVE_RUNS  global admission cap across workflows (0 = unlimited)
   FLOWKIT_LOG_FORMAT       text or json (default text)
-  FLOWKIT_URL              default server URL for "trigger"
+  FLOWKIT_URL              default server URL for "trigger", "deploy", "rollback"
 `);
 }
 
 async function main(): Promise<void> {
-  loadEnv();
   const [command, ...rest] = process.argv.slice(2);
-  switch (command) {
-    case "dev":
-      await commandDev();
-      return;
-    case "resume":
-      await commandResume(rest);
-      return;
-    case "list":
-      await commandList();
-      return;
-    case "run":
-      await commandRun(rest);
-      return;
-    case "logs":
-      await commandLogs(rest);
-      return;
-    case "show":
-      await commandShow(rest);
-      return;
-    case "events":
-      await commandEvents(rest);
-      return;
-    case "replay":
-      await commandReplay(rest);
-      return;
-    case "deploy":
-      await commandDeploy(rest);
-      return;
-    case "trigger":
-      await commandTrigger(rest);
-      return;
-    case "rollback":
-      await commandRollback(rest);
-      return;
-    case "export":
-      await commandExport(rest);
-      return;
-    case "secrets":
-      await commandSecrets(rest);
-      return;
-    case "backup":
-      await commandBackup(rest);
-      return;
-    case "restore":
-      await commandRestore(rest);
-      return;
-    case undefined:
-    case "help":
-    case "--help":
-    case "-h":
-      usage();
-      return;
-    default:
-      console.error(`unknown command "${command}"\n`);
-      usage();
-      process.exitCode = 1;
+  try {
+    switch (command) {
+      case "dev":
+        await commandDev();
+        return;
+      case "resume":
+        await commandResume(rest);
+        return;
+      case "list":
+        await commandList();
+        return;
+      case "run":
+        await commandRun(rest);
+        return;
+      case "logs":
+        await commandLogs(rest);
+        return;
+      case "show":
+        await commandShow(rest);
+        return;
+      case "events":
+        await commandEvents(rest);
+        return;
+      case "replay":
+        await commandReplay(rest);
+        return;
+      case "deploy":
+        await commandDeploy(rest);
+        return;
+      case "trigger":
+        await commandTrigger(rest);
+        return;
+      case "rollback":
+        await commandRollback(rest);
+        return;
+      case "export":
+        await commandExport(rest);
+        return;
+      case "secrets":
+        await commandSecrets(rest);
+        return;
+      case "backup":
+        await commandBackup(rest);
+        return;
+      case "restore":
+        await commandRestore(rest);
+        return;
+      case undefined:
+      case "help":
+      case "--help":
+      case "-h":
+        usage();
+        return;
+      default:
+        console.error(`unknown command "${command}"\n`);
+        usage();
+        process.exitCode = 1;
+    }
+  } catch (err) {
+    console.error(err instanceof Error ? err.message : String(err));
+    process.exitCode = 1;
   }
 }
 

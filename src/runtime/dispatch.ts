@@ -5,8 +5,11 @@ import { execute, type RunOptions, type RunResult } from "./runner.ts";
 import type { Store } from "./store.ts";
 
 const queues = new Map<string, WorkflowQueue>();
+const inflight = new Set<Promise<unknown>>();
 let globalLimit = 0;
+let globalActive = 0;
 let globalRejected = 0;
+const globalWaiting: Array<() => void> = [];
 
 export function newRunId(): string {
   return `run_${randomUUID().replace(/-/g, "")}`;
@@ -20,15 +23,40 @@ export function forgetQueue(env: string, workflow: string): void {
   queues.delete(`${env}:${workflow}`);
 }
 
-/** 0 (default) means no global cap; positive values reject new runs at admission. */
+/** 0 (default) means no global cap; positive values cap concurrent + queued runs across workflows. */
 export function setGlobalRunLimit(limit: number): void {
   globalLimit = Number.isFinite(limit) && limit > 0 ? Math.floor(limit) : 0;
 }
 
-export function globalQueueStats(): { limit: number; active: number; rejected: number } {
+export function globalQueueStats(): { limit: number; active: number; pending: number; rejected: number } {
   let active = 0;
-  for (const queue of queues.values()) active += queue.active;
-  return { limit: globalLimit, active, rejected: globalRejected };
+  let pending = 0;
+  for (const queue of queues.values()) {
+    active += queue.active;
+    pending += queue.pending;
+  }
+  return { limit: globalLimit, active, pending, rejected: globalRejected };
+}
+
+function acquireGlobalSlot(): Promise<void> {
+  if (globalLimit <= 0 || globalActive < globalLimit) {
+    globalActive += 1;
+    return Promise.resolve();
+  }
+  return new Promise<void>((resolve) => {
+    globalWaiting.push(() => {
+      globalActive += 1;
+      resolve();
+    });
+  });
+}
+
+function releaseGlobalSlot(): void {
+  globalActive = Math.max(0, globalActive - 1);
+  if (globalLimit === 0 || globalActive < globalLimit) {
+    const next = globalWaiting.shift();
+    if (next) next();
+  }
 }
 
 export function queueFor(env: string, workflow: Workflow): WorkflowQueue {
@@ -61,6 +89,15 @@ export interface DispatchResult {
 }
 
 /**
+ * Wait until all currently dispatched runs (including emitted child runs) finish.
+ */
+export async function drainDispatchedRuns(): Promise<void> {
+  while (inflight.size > 0) {
+    await Promise.allSettled([...inflight]);
+  }
+}
+
+/**
  * Enqueue a run. The run row is written as `queued` immediately so a restart
  * can requeue it; `execute` flips it to running when a slot is free. Returns
  * null when the workflow queue or the global cap rejects the event.
@@ -74,8 +111,9 @@ export function dispatch(
   const env = options.env;
   const runId = options.runId ?? newRunId();
   const queue = queueFor(env, workflow);
+  const stats = globalQueueStats();
 
-  if (globalLimit > 0 && globalQueueStats().active >= globalLimit) {
+  if (!options.resume && globalLimit > 0 && stats.active + stats.pending >= globalLimit) {
     globalRejected += 1;
     store.saveEvent({ event, workflow: workflow.name, runId: null });
     return null;
@@ -97,9 +135,17 @@ export function dispatch(
     });
   }
 
-  const done = queue.enqueue(() =>
-    execute(store, workflow, event, { ...options, env, runId, queued: !options.resume })
-  );
+  const done = queue.enqueue(async () => {
+    await acquireGlobalSlot();
+    try {
+      return await execute(store, workflow, event, { ...options, env, runId, queued: !options.resume });
+    } finally {
+      releaseGlobalSlot();
+    }
+  });
+  const tracked = done.catch(() => undefined);
+  inflight.add(tracked);
+  void tracked.finally(() => inflight.delete(tracked));
   store.saveEvent({ event, workflow: workflow.name, runId });
   return { runId, done };
 }

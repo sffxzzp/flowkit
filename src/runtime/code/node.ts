@@ -1,108 +1,127 @@
-import { writeFileSync } from "node:fs";
-import { join } from "node:path";
-import { pathToFileURL } from "node:url";
-import type { Dollar } from "../../sdk/types.ts";
-import { runProcess } from "./proc.ts";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join, resolve } from "node:path";
+import type { HttpResponse } from "../../sdk/types.ts";
+import { CancelledError } from "../cancel.ts";
+import { dataDir } from "../paths.ts";
+import { TimeoutError } from "../runner.ts";
+import { createRpcHandler, runProcess } from "./proc.ts";
 import type { CodeRunInput, CodeRunResult } from "./types.ts";
-import { scratchDir, sourceOf } from "./util.ts";
+import { createLineLogger, sanitizedChildEnv, scratchDir, sourceOf, withLock } from "./util.ts";
 
-type RunContext = { steps: Record<string, unknown>; $: Dollar };
-
-interface NodeComponent {
-  run?: (ctx: RunContext) => unknown;
-  handler?: (ctx: RunContext) => unknown;
-}
+const RUNNER_PATH = resolve(import.meta.dirname, "node", "runner.ts");
+const transpiler = new Bun.Transpiler({ loader: "ts" });
 
 /**
- * Runs a Pipedream-style Node.js code step in-process:
- *
- *   export default defineComponent({
- *     async run({ steps, $ }) { ... }
- *   })
- *
- * `defineComponent` is provided globally, exactly like in Pipedream.
+ * Runs a Pipedream-style Node.js/TypeScript code step in an isolated Bun
+ * subprocess, preventing ESM module cache leaks and allowing real timeouts
+ * and cancellation.
  */
 export async function runNodeCode(input: CodeRunInput): Promise<CodeRunResult> {
   const source = sourceOf(input);
   await ensureNodeDependencies(source, input);
+
   const dir = scratchDir(input);
-  const file = join(dir, "step.mjs");
-  writeFileSync(file, source, "utf8");
+  const codePath = join(dir, "step.ts");
+  const stepsPath = join(dir, "steps.json");
+  const resultPath = join(dir, "result.json");
 
-  (globalThis as Record<string, unknown>).defineComponent = (component: unknown) => component;
+  writeFileSync(codePath, source, "utf8");
+  writeFileSync(stepsPath, JSON.stringify(input.steps), "utf8");
 
-  const module = (await import(`${pathToFileURL(file).href}?t=${Date.now()}`)) as NodeComponent & {
-    default?: NodeComponent;
-  };
-
-  const named: Record<string, unknown> = {};
-
-  const scoped: Dollar = {
-    ...input.dollar,
-    export(key, value) {
-      named[key] = value;
+  const bunBin = process.env.FLOWKIT_BUN ?? process.execPath;
+  const result = await runProcess(bunBin, [RUNNER_PATH], {
+    cwd: dir,
+    env: {
+      ...sanitizedChildEnv(input.secrets, input.env),
+      PIPEDREAM_STEPS: stepsPath,
+      FLOWKIT_CODE: codePath,
+      FLOWKIT_RESULT: resultPath,
+      FLOWKIT_RUN_ID: input.runId,
+      FLOWKIT_WORKFLOW: input.dollar.workflow,
+      FLOWKIT_STEP_NAME: input.stepName,
     },
-    respond(res) {
-      input.responder(res);
-    },
-  };
+    timeoutMs: input.timeoutMs,
+    signal: input.signal,
+    onStdoutLine: createLineLogger(input, "info"),
+    onStderrLine: createLineLogger(input, "error"),
+    onRpc: createRpcHandler(input),
+  });
 
-  const component: NodeComponent = module.default ?? module;
-  let returned: unknown;
-
-  if (typeof component?.run === "function") {
-    returned = await component.run({ steps: input.steps, $: scoped });
-  } else if (typeof module.handler === "function") {
-    returned = await module.handler({ steps: input.steps, $: scoped });
-  } else {
-    throw new Error(
-      `node code step "${input.stepName}" must export defineComponent({ run }) or a handler function`
-    );
+  if (result.cancelled) throw new CancelledError();
+  if (result.timedOut) throw new TimeoutError(`step "${input.stepName}" timed out after ${input.timeoutMs}ms`);
+  if (result.code !== 0) {
+    throw new Error(`node step "${input.stepName}" exited with code ${result.code ?? "null"}`);
+  }
+  if (!existsSync(resultPath)) {
+    throw new Error(`node step "${input.stepName}" produced no result`);
   }
 
-  if (returned !== undefined) named.$return_value = returned;
+  const payload = JSON.parse(readFileSync(resultPath, "utf8")) as {
+    status: "ok" | "exit" | "error";
+    exports?: Record<string, unknown>;
+    response?: HttpResponse | null;
+    exit?: string | null;
+    error?: string | null;
+  };
 
-  return { exports: named };
+  if (payload.response) input.responder(payload.response);
+  if (payload.status === "error") {
+    throw new Error(payload.error || `node step "${input.stepName}" failed`);
+  }
+  return { exports: payload.exports ?? {}, exit: payload.exit ?? undefined };
 }
 
-/**
- * Pipedream installs the npm packages a Node step imports. We do the same,
- * installing only what cannot already be resolved from this project.
- */
 async function ensureNodeDependencies(source: string, input: CodeRunInput): Promise<void> {
   const specs = detectBareImports(source);
-  const missing: string[] = [];
+  if (specs.length === 0) return;
 
-  for (const spec of specs) {
-    try {
-      import.meta.resolve(spec);
-    } catch {
-      missing.push(spec);
+  await withLock("node-deps", async () => {
+    const depsRoot = dataDir();
+    const pkgDir = join(depsRoot, "node_modules");
+    const missing: string[] = [];
+
+    for (const spec of specs) {
+      if (existsSync(join(pkgDir, spec))) continue;
+      try {
+        import.meta.resolve(spec);
+      } catch {
+        missing.push(spec);
+      }
     }
-  }
-  if (missing.length === 0) return;
+    if (missing.length === 0) return;
 
-  input.log(`installing packages: ${missing.join(", ")}`);
-  const result = await runProcess(
-    process.env.FLOWKIT_BUN ?? "bun",
-    ["add", "--no-save", "--omit=dev", ...missing],
-    { cwd: process.cwd(), env: process.env, timeoutMs: 180_000 }
-  );
-  if (result.code !== 0) {
-    input.log(`bun add failed: ${result.stderr.trim().slice(0, 800)}`, "error");
-  }
+    mkdirSync(depsRoot, { recursive: true });
+    const pkgJson = join(depsRoot, "package.json");
+    if (!existsSync(pkgJson)) {
+      writeFileSync(pkgJson, JSON.stringify({ name: "flowkit-step-deps", private: true }) + "\n", "utf8");
+    }
+
+    input.log(`installing packages: ${missing.join(", ")}`);
+    const result = await runProcess(
+      process.env.FLOWKIT_BUN ?? process.execPath,
+      ["add", "--no-save", "--omit=dev", ...missing],
+      { cwd: depsRoot, env: process.env, timeoutMs: 180_000, signal: input.signal }
+    );
+    if (result.code !== 0) {
+      input.log(`bun add failed: ${result.stderr.trim().slice(0, 800)}`, "error");
+    }
+  });
 }
 
 function detectBareImports(source: string): string[] {
   const specs = new Set<string>();
-  const patterns = [/\bfrom\s+["']([^"']+)["']/g, /\brequire\(\s*["']([^"']+)["']\s*\)/g];
-
-  for (const pattern of patterns) {
-    for (const match of source.matchAll(pattern)) {
-      const spec = match[1];
-      if (!spec || spec.startsWith(".") || spec.startsWith("/") || spec.startsWith("node:")) continue;
-      specs.add(packageName(spec));
+  let scanned: Array<{ kind: string; path: string }>;
+  try {
+    scanned = transpiler.scanImports(source);
+  } catch {
+    return [];
+  }
+  for (const item of scanned) {
+    const spec = item.path;
+    if (!spec || spec.startsWith(".") || spec.startsWith("/") || spec.startsWith("node:") || spec.startsWith("bun:")) {
+      continue;
     }
+    specs.add(packageName(spec));
   }
   return [...specs];
 }

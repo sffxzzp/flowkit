@@ -4,8 +4,8 @@ import { metaSnapshot, storedSteps } from "./steps.ts";
 
 /**
  * Publishing is the single owner of the development -> production contract.
- * A deployment stores one effective {steps, meta} snapshot, writes the
- * production rows, and advances both environments' deployed version.
+ * Production holds the authoritative deployed version and snapshot; development
+ * does not mirror `deployed_version` so cross-DB state can never drift.
  */
 
 export class PublishError extends Error {
@@ -16,6 +16,13 @@ export class PublishError extends Error {
     this.name = "PublishError";
     this.status = status;
   }
+}
+
+export function deployedVersionOf(
+  envs: Record<EnvName, RuntimeEnv>,
+  name: string
+): number | null {
+  return envs.production.store.getWorkflowMeta(name)?.deployedVersion ?? null;
 }
 
 export function deployWorkflow(
@@ -35,34 +42,13 @@ export function deployWorkflow(
   const steps = storedSteps(dev.store, name);
   if (steps.length === 0) throw new PublishError(400, "workflow has no steps to deploy");
   const meta = metaSnapshot(workflow);
-  const prod = envs.production;
   const deployedAt = new Date().toISOString();
   const audit = {
     note: options.note?.trim() || null,
     actor: options.actor?.trim() || null,
     deployedAt,
   };
-  const version = prod.store.createVersion(name, steps, {
-    ...meta,
-    ...audit,
-    updatedAt: deployedAt,
-    deployedVersion: null,
-  });
-  activate(envs, name, steps, meta, version);
-  return version;
-}
-
-/** Write one snapshot into production and point development at it. */
-function activate(
-  envs: Record<EnvName, RuntimeEnv>,
-  name: string,
-  steps: ReturnType<typeof storedSteps>,
-  meta: ReturnType<typeof metaSnapshot>,
-  version: number
-): void {
-  envs.production.store.replaceWorkflowSteps(name, steps);
-  envs.production.store.upsertWorkflowMeta({ ...meta, deployedVersion: version });
-  envs.development.store.setDeployedVersion(name, version);
+  return envs.production.store.publishSnapshot(name, steps, meta, audit);
 }
 
 export function rollbackWorkflow(
@@ -70,11 +56,8 @@ export function rollbackWorkflow(
   name: string,
   version: number
 ): void {
-  const prod = envs.production;
-  const snapshot = prod.store.getVersion(name, version);
-  if (!snapshot) throw new PublishError(404, `version ${version} of "${name}" not found`);
-  const { updatedAt: _updatedAt, ...meta } = snapshot.meta;
-  activate(envs, name, snapshot.steps, meta, version);
+  const ok = envs.production.store.activateVersion(name, version);
+  if (!ok) throw new PublishError(404, `version ${version} of "${name}" not found`);
 }
 
 export interface StepDiff {
@@ -88,6 +71,7 @@ export interface WorkflowDiff {
   workflow: string;
   deployedVersion: number | null;
   changed: boolean;
+  reordered: boolean;
   steps: StepDiff[];
   meta: Array<{ field: string; before: unknown; after: unknown }>;
 }
@@ -101,24 +85,43 @@ export function diffWorkflow(
   if (!dev) throw new PublishError(404, `unknown workflow "${name}" in development`);
   const before = storedSteps(envs.production.store, name);
   const after = storedSteps(envs.development.store, name);
+
+  const beforeSet = new Set(before.map((step) => step.name));
+  const afterSet = new Set(after.map((step) => step.name));
+  const commonBefore = before.filter((step) => afterSet.has(step.name)).map((s) => s.name);
+  const commonAfter = after.filter((step) => beforeSet.has(step.name)).map((s) => s.name);
+  const movedNames = new Set<string>();
+  for (let i = 0; i < commonBefore.length; i += 1) {
+    if (commonBefore[i] !== commonAfter[i]) {
+      movedNames.add(commonBefore[i]);
+      movedNames.add(commonAfter[i]);
+    }
+  }
+  const reordered = movedNames.size > 0;
+
   const names = new Set([...before.map((step) => step.name), ...after.map((step) => step.name)]);
   const steps: StepDiff[] = [];
   for (const stepName of names) {
     const old = before.find((step) => step.name === stepName);
     const next = after.find((step) => step.name === stepName);
-    const status = !old ? "added" : !next ? "removed" : JSON.stringify(old) !== JSON.stringify(next) ? "changed" : "same";
+    const status = !old
+      ? "added"
+      : !next
+        ? "removed"
+        : JSON.stringify(old) !== JSON.stringify(next) || movedNames.has(stepName)
+          ? "changed"
+          : "same";
     steps.push({ name: stepName, status, before: old ?? null, after: next ?? null });
   }
 
-  const prodWorkflow = envs.production.workflows.find((candidate) => candidate.name === name);
+  const prodRow = envs.production.store.getWorkflowMeta(name);
   const devMeta = metaSnapshot(dev);
-  const prodMeta = prodWorkflow ? metaSnapshot(prodWorkflow) : null;
   const meta: WorkflowDiff["meta"] = [];
-  if (prodMeta) {
+  if (prodRow) {
     for (const field of Object.keys(devMeta) as Array<keyof typeof devMeta>) {
-      if (field === "workflow") continue;
-      if (JSON.stringify(devMeta[field]) !== JSON.stringify(prodMeta[field])) {
-        meta.push({ field, before: prodMeta[field], after: devMeta[field] });
+      if (field === "workflow" || field === "source") continue;
+      if (JSON.stringify(devMeta[field]) !== JSON.stringify(prodRow[field])) {
+        meta.push({ field, before: prodRow[field], after: devMeta[field] });
       }
     }
   } else {
@@ -127,8 +130,9 @@ export function diffWorkflow(
 
   return {
     workflow: name,
-    deployedVersion: envs.production.store.getWorkflowMeta(name)?.deployedVersion ?? null,
-    changed: steps.some((step) => step.status !== "same") || meta.length > 0,
+    deployedVersion: prodRow?.deployedVersion ?? null,
+    changed: steps.some((step) => step.status !== "same") || meta.length > 0 || reordered,
+    reordered,
     steps,
     meta,
   };

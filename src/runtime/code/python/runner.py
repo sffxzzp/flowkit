@@ -2,13 +2,12 @@
 
 The user's file is imported and `handler(pd)` is called. `pd` mirrors the
 Pipedream Python API closely enough that scripts copied from Pipedream run
-unmodified: steps, respond, flow.exit, export, log.
+unmodified: steps, respond, flow.exit, export, store, secret, emit, log.
 """
 
 import importlib.util
 import json
 import os
-import sqlite3
 import sys
 import traceback
 
@@ -24,60 +23,63 @@ class Flow:
         raise FlowExit(reason)
 
 
+_RPC_TAG = os.environ.pop("FLOWKIT_RPC_TAG", "")
+_RPC_BUF = bytearray()
+
+
+def _rpc(op, **kwargs):
+    payload = {"op": op}
+    payload.update(kwargs)
+    sys.stderr.flush()
+    data = ("\n" + _RPC_TAG + json.dumps(payload) + "\n").encode("utf-8")
+    view = memoryview(data)
+    offset = 0
+    while offset < len(data):
+        written = os.write(2, view[offset:])
+        offset += written
+    while True:
+        nl = _RPC_BUF.find(b"\n")
+        if nl != -1:
+            raw = bytes(_RPC_BUF[:nl]).decode("utf-8")
+            del _RPC_BUF[: nl + 1]
+            break
+        chunk = os.read(0, 4096)
+        if not chunk:
+            raw = bytes(_RPC_BUF).decode("utf-8")
+            _RPC_BUF.clear()
+            break
+        _RPC_BUF.extend(chunk)
+    if not raw:
+        raise RuntimeError("RPC channel closed")
+    res = json.loads(raw)
+    if not res.get("ok"):
+        raise RuntimeError(res.get("error") or "RPC call failed")
+    return res.get("value")
+
+
 class DataStore:
-    """Same key/value store the UI and Node steps use, backed by SQLite."""
-
-    def __init__(self, namespace):
-        self.namespace = namespace
-
-    def _connect(self):
-        conn = sqlite3.connect(os.environ["FLOWKIT_DB"], timeout=10)
-        conn.execute("PRAGMA journal_mode=WAL")
-        return conn
+    """Persistent workflow KV store proxied over the parent runtime RPC channel."""
 
     def get(self, key, default=None):
-        with self._connect() as conn:
-            row = conn.execute(
-                "SELECT value FROM kv WHERE namespace = ? AND key = ?", (self.namespace, key)
-            ).fetchone()
-        if row is None:
-            return default
-        try:
-            return json.loads(row[0])
-        except json.JSONDecodeError:
-            return default
+        val = _rpc("kv.get", key=key)
+        return default if val is None else val
 
     def set(self, key, value):
-        from datetime import datetime, timezone
-
-        now = datetime.now(timezone.utc).isoformat()
-        payload = json.dumps(value)
-        with self._connect() as conn:
-            conn.execute(
-                """INSERT INTO kv (namespace, key, value, updated_at) VALUES (?, ?, ?, ?)
-                   ON CONFLICT(namespace, key) DO UPDATE SET value = excluded.value,
-                   updated_at = excluded.updated_at""",
-                (self.namespace, key, payload, now),
-            )
+        _rpc("kv.set", key=key, value=value)
         return value
 
     def delete(self, key):
-        with self._connect() as conn:
-            conn.execute("DELETE FROM kv WHERE namespace = ? AND key = ?", (self.namespace, key))
+        _rpc("kv.delete", key=key)
 
     def keys(self):
-        with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT key FROM kv WHERE namespace = ? ORDER BY key", (self.namespace,)
-            ).fetchall()
-        return [row[0] for row in rows]
+        return _rpc("kv.keys") or []
 
 
 class PD:
     def __init__(self, steps):
         self.steps = steps
         self.flow = Flow()
-        self.store = DataStore(os.environ.get("FLOWKIT_KV_NAMESPACE", "default"))
+        self.store = DataStore()
         self._exports = {}
         self._response = None
 
@@ -87,8 +89,14 @@ class PD:
     def respond(self, response):
         self._response = response
 
+    def secret(self, name):
+        return _rpc("secret", name=name)
+
+    def emit(self, name, payload=None):
+        return _rpc("emit", name=name, payload=payload) or []
+
     def log(self, *args):
-        print(*args)
+        print(*args, flush=True)
 
 
 def load_handler(path):
@@ -103,8 +111,8 @@ def load_handler(path):
 
 def main():
     steps_path = os.environ["PIPEDREAM_STEPS"]
-    code_path = os.environ["FLOWKIT_CODE"]
-    result_path = os.environ["FLOWKIT_RESULT"]
+    code_path = os.environ.pop("FLOWKIT_CODE")
+    result_path = os.environ.pop("FLOWKIT_RESULT")
 
     with open(steps_path, "r", encoding="utf-8") as handle:
         steps = json.load(handle)
@@ -135,7 +143,7 @@ def main():
 
     result["status"] = status
     with open(result_path, "w", encoding="utf-8") as handle:
-        json.dump(result, handle)
+        json.dump(result, handle, default=str)
 
     # Always exit 0: the status field distinguishes failure so the parent can
     # show the traceback rather than a bare exit code.

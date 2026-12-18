@@ -29,8 +29,10 @@ export function createEmitter(
         name,
       };
       const queued = dispatch(env.store, workflow, event, { env: env.name, emit });
-      if (queued) ids.push(queued.runId);
-      else log(`[emit] ${workflow.name}: queue full for event "${name}"`);
+      if (queued) {
+        queued.done.catch(() => undefined);
+        ids.push(queued.runId);
+      } else log(`[emit] ${workflow.name}: queue full for event "${name}"`);
     }
     return ids;
   };

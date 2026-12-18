@@ -3,26 +3,27 @@ import { createHmac } from "node:crypto";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
-import { after, before, test } from "node:test";
-import { DatabaseSync } from "node:sqlite";
-import { loadEnvironmentWorkflows, openEnvironment } from "../src/runtime/environments.ts";
+import { afterAll, beforeAll, test } from "bun:test";
+import { Database } from "bun:sqlite";
+import { drainDispatchedRuns } from "../src/runtime/dispatch.ts";
+import { loadEnvironmentWorkflows, openEnvironment, type RuntimeEnv } from "../src/runtime/environments.ts";
 import { recoverUnfinishedRuns } from "../src/runtime/recovery.ts";
 import { startApp } from "../src/server/app.ts";
 import { startScheduler } from "../src/runtime/scheduler.ts";
 import { Store } from "../src/runtime/store.ts";
 
-const root = mkdtempSync(join(tmpdir(), "flowkit-features-"));
-const dataDir = join(root, "data");
-const workflowsDir = join(root, "workflows");
-mkdirSync(dataDir, { recursive: true });
-mkdirSync(workflowsDir, { recursive: true });
-process.env.FLOWKIT_DATA_DIR = dataDir;
-process.env.FLOWKIT_WORKFLOWS = workflowsDir;
-process.env.FLOWKIT_LOG_FORMAT = "text";
-
 const sdk = resolve(process.cwd(), "src/sdk/index.ts");
 const TOKEN = "test-token-12345";
 const sleep = (ms: number) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
+
+let root = "";
+let dataDir = "";
+let workflowsDir = "";
+let prevDataDir: string | undefined;
+let prevWorkflowsDir: string | undefined;
+let entities: Record<"development" | "production", RuntimeEnv>;
+let app: ReturnType<typeof startApp>;
+let base = "";
 
 function workflowFile(name: string, config: string): void {
   writeFileSync(
@@ -46,14 +47,6 @@ const secretStepCode = `export default defineComponent({
     return { token };
   },
 });`;
-
-const entities = {
-  development: openEnvironment("development"),
-  production: openEnvironment("production"),
-};
-
-let app: ReturnType<typeof startApp>;
-let base = "";
 
 interface CallOptions extends RequestInit {
   auth?: boolean;
@@ -90,7 +83,23 @@ async function waitRun(id: string, env = "development"): Promise<any> {
   return detail.body;
 }
 
-before(async () => {
+beforeAll(async () => {
+  prevDataDir = process.env.FLOWKIT_DATA_DIR;
+  prevWorkflowsDir = process.env.FLOWKIT_WORKFLOWS;
+  root = mkdtempSync(join(tmpdir(), "flowkit-features-"));
+  dataDir = join(root, "data");
+  workflowsDir = join(root, "workflows");
+  mkdirSync(dataDir, { recursive: true });
+  mkdirSync(workflowsDir, { recursive: true });
+  process.env.FLOWKIT_DATA_DIR = dataDir;
+  process.env.FLOWKIT_WORKFLOWS = workflowsDir;
+  process.env.FLOWKIT_LOG_FORMAT = "text";
+
+  entities = {
+    development: openEnvironment("development"),
+    production: openEnvironment("production"),
+  };
+
   workflowFile("echo", `{
     name: "echo",
     description: "echo",
@@ -139,11 +148,16 @@ before(async () => {
   base = `http://127.0.0.1:${app.port}`;
 });
 
-after(async () => {
+afterAll(async () => {
   await app?.close();
-  entities.development.store.close();
-  entities.production.store.close();
-  rmSync(root, { recursive: true, force: true });
+  await drainDispatchedRuns();
+  entities?.development.store.close();
+  entities?.production.store.close();
+  if (prevDataDir === undefined) delete process.env.FLOWKIT_DATA_DIR;
+  else process.env.FLOWKIT_DATA_DIR = prevDataDir;
+  if (prevWorkflowsDir === undefined) delete process.env.FLOWKIT_WORKFLOWS;
+  else process.env.FLOWKIT_WORKFLOWS = prevWorkflowsDir;
+  if (root) rmSync(root, { recursive: true, force: true });
 });
 
 test("unauthenticated API calls are rejected but health stays public", async () => {
@@ -382,15 +396,18 @@ test("cron preview validates schedules and timezones", async () => {
   assert.ok(good.body.next[0] < good.body.next[1]);
 });
 
-test("the scheduler fires cron triggers and catches up after downtime", { timeout: 20_000 }, async () => {
+test("the scheduler fires cron triggers and catches up after downtime", async () => {
   const scheduler = startScheduler({
     env: "development",
     store: entities.development.store,
     workflows: entities.development.workflows,
     log: () => undefined,
   });
-  await sleep(2300);
-  scheduler.stop();
+  try {
+    await sleep(2300);
+  } finally {
+    scheduler.stop();
+  }
   const runs = await call("/api/runs?env=development&workflow=cronny");
   assert.ok(runs.body.runs.length >= 1, "expected at least one cron run");
 
@@ -405,15 +422,18 @@ test("the scheduler fires cron triggers and catches up after downtime", { timeou
     workflows: entities.development.workflows,
     log: () => undefined,
   });
-  await sleep(400);
-  restarted.stop();
+  try {
+    await sleep(400);
+  } finally {
+    restarted.stop();
+  }
 
   const events = entities.development.store.listEvents({ workflow: "cronny", limit: 50 });
   const caughtUp = events.some(
     (event) => typeof event.payload === "object" && event.payload !== null && (event.payload as any).catchUp === true
   );
   assert.ok(caughtUp, "expected one catch-up run after downtime");
-});
+}, 20_000);
 
 test("deploys record an actor and note, and diff shows pending edits", async () => {
   const deployed = await call("/api/workflows/echo/deploy?env=development", {
@@ -496,7 +516,7 @@ test("retention prunes old finished runs but keeps running ones and the deployed
 
 test("legacy global secrets survive the single-file schema", () => {
   const file = join(root, "legacy.db");
-  const legacy = new DatabaseSync(file);
+  const legacy = new Database(file);
   legacy.exec(
     "CREATE TABLE secrets (name TEXT PRIMARY KEY, value TEXT NOT NULL, updated_at TEXT NOT NULL);"
   );
@@ -517,7 +537,7 @@ test("legacy global secrets survive the single-file schema", () => {
 
 test("scoped secret rows collapse to one value per name", () => {
   const file = join(root, "scoped-secrets.db");
-  const scoped = new DatabaseSync(file);
+  const scoped = new Database(file);
   scoped.exec(`
     CREATE TABLE secrets (
       env TEXT NOT NULL,

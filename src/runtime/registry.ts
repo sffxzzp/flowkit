@@ -1,5 +1,6 @@
-import { readdirSync } from "node:fs";
+import { existsSync, readdirSync, statSync } from "node:fs";
 import { extname, join } from "node:path";
+import { pathToFileURL } from "node:url";
 import type { Workflow } from "../sdk/types.ts";
 
 const LOADABLE = new Set([".ts", ".mts", ".js", ".mjs"]);
@@ -7,20 +8,20 @@ const LOADABLE = new Set([".ts", ".mts", ".js", ".mjs"]);
 /**
  * Imports every module in `dir` and collects default exports that look like a
  * workflow. Files starting with "_" are skipped, so helpers can live alongside
- * workflows.
+ * workflows. Uses file mtime as cache key so unchanged files don't leak modules
+ * across reloads while edited files are picked up cleanly.
  */
 export async function loadWorkflows(dir: string): Promise<Workflow[]> {
+  if (!existsSync(dir)) return [];
   const files = readdirSync(dir)
     .filter((file) => !file.startsWith("_") && LOADABLE.has(extname(file)))
     .sort();
 
   const workflows: Workflow[] = [];
-  const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   for (const file of files) {
-    // A fresh query string busts the module cache, so creating, deleting or
-    // editing a workflow file is picked up without a restart. Bun ignores the
-    // query on file:// URLs, so use a plain path.
-    const module = (await import(`${join(dir, file)}?v=${stamp}`)) as {
+    const fullPath = join(dir, file);
+    const mtime = Math.trunc(statSync(fullPath).mtimeMs);
+    const module = (await import(`${pathToFileURL(fullPath).href}?m=${mtime}`)) as {
       default?: Workflow;
     };
     const workflow = module.default;
@@ -35,4 +36,14 @@ export async function loadWorkflows(dir: string): Promise<Workflow[]> {
     workflows.push(workflow);
   }
   return workflows;
+}
+
+/** Import a single workflow module from an arbitrary path (e.g. a temp file during import). */
+export async function importWorkflowModule(filePath: string): Promise<Workflow> {
+  const module = (await import(pathToFileURL(filePath).href)) as { default?: Workflow };
+  const workflow = module.default;
+  if (!workflow || typeof workflow.run !== "function" || typeof workflow.name !== "string") {
+    throw new Error("module must default-export a defineWorkflow(...) definition");
+  }
+  return workflow;
 }
