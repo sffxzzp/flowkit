@@ -3,8 +3,7 @@ import type { IncomingMessage, ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
 import type { Event } from "../../sdk/types.ts";
 import { globalQueueStats, newEventId, queueSnapshot } from "../../runtime/dispatch.ts";
-import { DEFAULT_ENV, ENVIRONMENTS } from "../../runtime/environments.ts";
-import { pruneEnvironment, retentionFor } from "../../runtime/maintenance.ts";
+import { pruneRuntime, retentionFor } from "../../runtime/maintenance.ts";
 import { dataDir } from "../../runtime/paths.ts";
 import { cronNextRuns } from "../../runtime/scheduler.ts";
 import { verifyWebhookSignature } from "../auth.ts";
@@ -20,7 +19,7 @@ import {
   type Router,
 } from "../router.ts";
 
-let pkgVersion = "0.2.0";
+let pkgVersion = "0.3.0";
 try {
   const pkg = JSON.parse(
     readFileSync(resolve(import.meta.dirname, "..", "..", "..", "package.json"), "utf8")
@@ -32,36 +31,42 @@ try {
 
 export function registerSystemRoutes(router: Router<RouteRequest>): void {
   router.get("/api/health", "/api/health", ({ res, ctx }) => {
+    const { store, workflows } = ctx.runtime;
+    const stats = store.stats();
     sendJson(res, 200, {
       ok: true,
-      workflows: ctx.envs.production.workflows.length,
-      environments: ENVIRONMENTS.map((name) => ({
-        name,
-        workflows: ctx.envs[name].workflows.length,
-        runs: ctx.envs[name].store.stats().runs,
-        dbSizeBytes: ctx.envs[name].store.dbSizeBytes(),
-      })),
+      workflows: workflows.length,
+      activeWorkflows: workflows.filter((workflow) => workflow.enabled !== false).length,
+      runs: stats.runs,
+      running: stats.running,
+      dbSizeBytes: store.dbSizeBytes(),
       queues: globalQueueStats(),
       sseConnections: ctx.activeStreams.size,
     });
   });
 
+  router.get("/api/session", "/api/session", ({ res, ctx }) => {
+    sendJson(res, 200, {
+      authEnabled: Boolean(ctx.authEnabled),
+      actor: ctx.actor,
+    });
+  });
+
   router.get("/metrics", "/metrics", ({ res, ctx }) => {
+    const { store, workflows } = ctx.runtime;
     const lines: string[] = [];
-    for (const envName of ENVIRONMENTS) {
-      const stats = ctx.envs[envName].store.stats();
-      for (const [key, value] of Object.entries(stats)) {
-        lines.push(`flowkit_${key}{env="${envName}"} ${value}`);
-      }
-      lines.push(`flowkit_db_bytes{env="${envName}"} ${ctx.envs[envName].store.dbSizeBytes()}`);
-      for (const workflow of ctx.envs[envName].workflows) {
-        const queue = queueSnapshot(envName, workflow);
-        const labels = `env="${envName}",workflow="${workflow.name}"`;
-        lines.push(`flowkit_queue_active{${labels}} ${queue.active}`);
-        lines.push(`flowkit_queue_pending{${labels}} ${queue.pending}`);
-        lines.push(`flowkit_queue_rejected{${labels}} ${queue.rejected}`);
-        lines.push(`flowkit_queue_oldest_wait_ms{${labels}} ${queue.oldestWaitMs}`);
-      }
+    const stats = store.stats();
+    for (const [key, value] of Object.entries(stats)) {
+      lines.push(`flowkit_${key} ${value}`);
+    }
+    lines.push(`flowkit_db_bytes ${store.dbSizeBytes()}`);
+    for (const workflow of workflows) {
+      const queue = queueSnapshot(workflow);
+      const label = `workflow="${workflow.name.replace(/\\/g, "\\\\").replace(/"/g, '\\"')}"`;
+      lines.push(`flowkit_queue_active{${label}} ${queue.active}`);
+      lines.push(`flowkit_queue_pending{${label}} ${queue.pending}`);
+      lines.push(`flowkit_queue_rejected{${label}} ${queue.rejected}`);
+      lines.push(`flowkit_queue_oldest_wait_ms{${label}} ${queue.oldestWaitMs}`);
     }
     const global = globalQueueStats();
     lines.push(`flowkit_global_active ${global.active}`);
@@ -81,7 +86,7 @@ export function registerSystemRoutes(router: Router<RouteRequest>): void {
         title: "flowkit",
         version: pkgVersion,
         description:
-          "Self-hosted automation runtime. Pass ?env=development|production on every API call.",
+          "Self-hosted automation runtime. Edits apply immediately; use snapshots and rollback for history.",
       },
       paths: Object.fromEntries(
         Object.entries(paths).map(([path, methods]) => [
@@ -92,33 +97,13 @@ export function registerSystemRoutes(router: Router<RouteRequest>): void {
     });
   });
 
-  router.get("/api/environments", "/api/environments", ({ res, ctx }) => {
-    sendJson(res, 200, {
-      default: DEFAULT_ENV,
-      environments: ENVIRONMENTS.map((name) => {
-        const env = ctx.envs[name];
-        const stats = env.store.stats();
-        return {
-          name,
-          workflows: env.workflows.length,
-          runs: stats.runs,
-          running: stats.running,
-          stores: env.store.listDataStores().length,
-        };
-      }),
-    });
-  });
-
   router.get("/api/queues", "/api/queues", ({ res, ctx }) => {
     sendJson(res, 200, {
       global: globalQueueStats(),
-      queues: ENVIRONMENTS.flatMap((envName) =>
-        ctx.envs[envName].workflows.map((workflow) => ({
-          env: envName,
-          workflow: workflow.name,
-          ...queueSnapshot(envName, workflow),
-        }))
-      ),
+      queues: ctx.runtime.workflows.map((workflow) => ({
+        workflow: workflow.name,
+        ...queueSnapshot(workflow),
+      })),
     });
   });
 
@@ -142,9 +127,10 @@ export function registerSystemRoutes(router: Router<RouteRequest>): void {
     }
   });
 
-  router.get("/api/settings", "/api/settings", ({ res, env }) => {
-    const settings = env.store.listSettings();
-    const retention = retentionFor(env);
+  router.get("/api/settings", "/api/settings", ({ res, ctx }) => {
+    const { store } = ctx.runtime;
+    const settings = store.listSettings();
+    const retention = retentionFor(ctx.runtime);
     sendJson(res, 200, {
       error_webhook: settings.error_webhook ?? "",
       error_event: settings.error_event ?? "",
@@ -153,19 +139,20 @@ export function registerSystemRoutes(router: Router<RouteRequest>): void {
       max_runs_per_workflow: String(retention.maxRunsPerWorkflow),
       max_versions_per_workflow: String(retention.maxVersionsPerWorkflow),
       retention,
-      dbSizeBytes: env.store.dbSizeBytes(),
+      dbSizeBytes: store.dbSizeBytes(),
     });
   });
 
-  router.put("/api/settings", "/api/settings", async ({ req, res, env }) => {
+  router.put("/api/settings", "/api/settings", async ({ req, res, ctx }) => {
     const body = await readJson(req);
     if (!body || typeof body !== "object") {
       sendJson(res, 400, { error: "body is required" });
       return;
     }
+    const { store } = ctx.runtime;
     try {
       for (const key of ["error_webhook", "error_event"]) {
-        if (typeof body[key] === "string") env.store.setSetting(key, body[key] as string);
+        if (typeof body[key] === "string") store.setSetting(key, body[key] as string);
       }
       for (const [key, min] of [
         ["alert_after_failures", 1],
@@ -178,7 +165,7 @@ export function registerSystemRoutes(router: Router<RouteRequest>): void {
         if (!Number.isInteger(value) || value < min) {
           throw new Error(`${key} must be an integer >= ${min}`);
         }
-        env.store.setSetting(key, String(value));
+        store.setSetting(key, String(value));
       }
     } catch (err) {
       sendJson(res, 400, { error: errorMessage(err) });
@@ -188,12 +175,11 @@ export function registerSystemRoutes(router: Router<RouteRequest>): void {
   });
 
   router.post("/api/maintenance/prune", "/api/maintenance/prune", ({ res, ctx }) => {
-    const summaries = ENVIRONMENTS.map((envName) => pruneEnvironment(ctx.envs[envName]));
-    sendJson(res, 200, { pruned: summaries });
+    sendJson(res, 200, { pruned: pruneRuntime(ctx.runtime) });
   });
 
-  router.get("/api/backup", "/api/backup", ({ res, env }) => {
-    const temp = join(dataDir(), `backup-${env.name}-${Date.now()}.db`);
+  router.get("/api/backup", "/api/backup", ({ res, ctx }) => {
+    const temp = join(dataDir(), `backup-${Date.now()}.db`);
     let cleaned = false;
     const cleanup = (): void => {
       if (cleaned) return;
@@ -208,7 +194,7 @@ export function registerSystemRoutes(router: Router<RouteRequest>): void {
     };
 
     try {
-      env.store.db.exec(`VACUUM INTO '${temp.replace(/'/g, "''")}'`);
+      ctx.runtime.store.db.exec(`VACUUM INTO '${temp.replace(/'/g, "''")}'`);
     } catch (err) {
       cleanup();
       throw err;
@@ -216,7 +202,7 @@ export function registerSystemRoutes(router: Router<RouteRequest>): void {
 
     res.writeHead(200, {
       "content-type": "application/octet-stream",
-      "content-disposition": `attachment; filename="flowkit-${env.name}.db"`,
+      "content-disposition": 'attachment; filename="flowkit.db"',
       "cache-control": "no-store",
     });
 
@@ -239,9 +225,13 @@ export async function handleWebhookRequest(
   route: WebhookRoute,
   ctx: ServerContext
 ): Promise<void> {
-  const routeEnv = ctx.envs[route.env];
+  const { store } = ctx.runtime;
   if (route.method && route.method.toUpperCase() !== method) {
     sendJson(res, 405, { error: "method not allowed", expected: route.method });
+    return;
+  }
+  if (route.workflow.enabled === false) {
+    sendJson(res, 503, { error: "workflow is paused" });
     return;
   }
 
@@ -254,8 +244,7 @@ export async function handleWebhookRequest(
   }
 
   if (route.trigger.type === "webhook" && route.trigger.secret) {
-    const secret =
-      routeEnv.store.getSecrets()[route.trigger.secret] ?? process.env[route.trigger.secret];
+    const secret = store.getSecrets()[route.trigger.secret] ?? process.env[route.trigger.secret];
     const signatureHeader = req.headers["x-flowkit-signature"] ?? req.headers["x-hub-signature-256"];
     const signature = typeof signatureHeader === "string" ? signatureHeader : undefined;
     if (!secret || !verifyWebhookSignature(secret, raw, signature)) {
@@ -272,7 +261,7 @@ export async function handleWebhookRequest(
 
   const key = idempotencyKey(req.headers, bodyObj);
   if (key) {
-    const existing = routeEnv.store.getIdempotentRun(route.workflow.name, key);
+    const existing = store.getIdempotentRun(route.workflow.name, key);
     if (existing) {
       sendJson(res, 202, { accepted: true, runId: existing, deduplicated: true });
       return;
@@ -303,9 +292,9 @@ export async function handleWebhookRequest(
     url: `${protocol}://${host}${url.pathname}${url.search}`,
   };
 
-  const queued = ctx.enqueueRun(res, routeEnv, route.workflow, event);
+  const queued = ctx.enqueueRun(res, route.workflow, event);
   if (!queued) return;
-  if (key) routeEnv.store.saveIdempotency(route.workflow.name, key, queued.runId);
+  if (key) store.saveIdempotency(route.workflow.name, key, queued.runId);
 
   if (!route.workflow.syncResponse) {
     queued.done.catch(() => undefined);
@@ -329,10 +318,8 @@ export async function handleWebhookRequest(
         if (k.toLowerCase() === "content-type") contentType = v.toLowerCase();
       }
     }
-    const isPlainBody =
-      typeof response.body === "string" || Buffer.isBuffer(response.body);
-    const wantsNonJson =
-      (contentType && !contentType.includes("json")) || (isPlainBody && !contentType);
+    const isPlainBody = typeof response.body === "string" || Buffer.isBuffer(response.body);
+    const wantsNonJson = (contentType && !contentType.includes("json")) || (isPlainBody && !contentType);
     if (wantsNonJson && isPlainBody) {
       res.writeHead(response.status ?? 200, {
         "content-type": headers["content-type"] ?? headers["Content-Type"] ?? "text/plain; charset=utf-8",

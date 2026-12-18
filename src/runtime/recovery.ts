@@ -38,7 +38,7 @@ export function recoverUnfinishedRuns(
   store: Store,
   workflows: Workflow[],
   log: (message: string) => void = console.log,
-  options: { env: string; emit?: (name: string, payload: unknown) => string[] }
+  options: { emit?: (name: string, payload: unknown) => string[] } = {}
 ): RecoveryResult {
   const result: RecoveryResult = { resumed: [], requeued: [], failed: [], pending: [] };
 
@@ -56,7 +56,6 @@ export function recoverUnfinishedRuns(
       continue;
     }
     const queued = dispatch(store, workflow, event, {
-      env: options.env,
       emit: options.emit,
       runId: run.id,
       existingRun: true,
@@ -90,7 +89,6 @@ export function recoverUnfinishedRuns(
       continue;
     }
     const resumed = dispatch(store, workflow, event, {
-      env: options.env,
       emit: options.emit,
       runId: run.id,
       resume: true,

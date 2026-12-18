@@ -98,12 +98,6 @@ export function createLineLogger(
   };
 }
 
-export function logOutput(input: CodeRunInput, stdout: string, level: "info" | "error" = "info"): void {
-  const lines = stdout.split("\n").filter((line) => line.trim().length > 0);
-  for (const line of lines.slice(0, 200)) input.log(line, level);
-  if (lines.length > 200) input.log(`... ${lines.length - 200} more lines truncated`, "warn");
-}
-
 /** Scans Pipedream's `# pipedream add-package x` magic comments. */
 export function declaredPackages(code: string, explicit?: string[]): string[] {
   const found = new Set(explicit ?? []);

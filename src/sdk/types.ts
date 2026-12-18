@@ -96,7 +96,7 @@ export interface Dollar {
   secret(name: string): string;
   /** Small persistent key/value store, scoped per workflow. */
   store: KVStore;
-  /** Trigger every workflow listening for `name` in this environment. Returns run ids. */
+  /** Trigger every workflow listening for `name`. Returns run ids. */
   emit(name: string, payload?: unknown): string[];
   log(message: string): void;
   warn(message: string): void;
@@ -199,6 +199,8 @@ export interface WorkflowConfig {
   /** Unique, stable id (letters, digits, dashes, underscores). */
   name: string;
   description?: string;
+  /** Whether cron, poll, event and webhook triggers are active. Default true. */
+  enabled?: boolean;
   triggers: Trigger[];
   /** Max parallel runs for this workflow. Default 1 (serialized). */
   concurrency?: number;

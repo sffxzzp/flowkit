@@ -1,28 +1,24 @@
+import { existsSync, readFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
+import { basename, join } from "node:path";
 import type { Event, Trigger, Workflow, WorkflowStepKind } from "../sdk/types.ts";
 import { normalizeLanguage } from "../runtime/code/index.ts";
 import { dispatch, queueSnapshot, type DispatchResult } from "../runtime/dispatch.ts";
 import { createEmitter } from "../runtime/emit.ts";
-import {
-  DEFAULT_ENV,
-  ENVIRONMENTS,
-  isEnvName,
-  type EnvName,
-  type RuntimeEnv,
-} from "../runtime/environments.ts";
-import { deployedVersionOf, pendingChanges } from "../runtime/publish.ts";
+import { workflowsDir } from "../runtime/paths.ts";
+import type { Runtime } from "../runtime/runtime.ts";
 import { cronNextRuns } from "../runtime/scheduler.ts";
 import { applyMeta, applySteps, readSteps } from "../runtime/steps.ts";
 import type { Store } from "../runtime/store.ts";
-import { validateWebhookPath, webhookBase, webhookPath } from "../runtime/webhooks.ts";
+import { hasUnsavedSnapshotChanges } from "../runtime/versions.ts";
+import { validateWebhookPath, webhookBase } from "../runtime/webhooks.ts";
 import { errorMessage, sendJson } from "./router.ts";
 
 export interface WebhookRoute {
-  env: EnvName;
   workflow: Workflow;
   trigger: Trigger;
   method?: string;
-  /** Path the runtime answers on, including the environment prefix. */
+  /** Bare path the runtime answers on, e.g. /hooks/my-hook. */
   path: string;
 }
 
@@ -44,8 +40,8 @@ export interface StepView {
 
 export interface WorkflowView {
   name: string;
-  env: EnvName;
   description: string | null;
+  enabled: boolean;
   source: string | null;
   triggers: Trigger[];
   webhooks: Array<{ path: string; url: string; method: string }>;
@@ -53,40 +49,33 @@ export interface WorkflowView {
   maxQueue: number;
   timeoutMs: number;
   syncResponse: boolean;
-  queue: {
-    active: number;
-    pending: number;
-    rejected: number;
-    oldestWaitMs: number;
-    concurrency: number;
-    maxQueue: number;
-  };
+  queue: ReturnType<typeof queueSnapshot>;
   lastRun: ReturnType<Store["listRuns"]>[number] | null;
   editable: boolean;
   declarative: boolean;
-  deployedVersion: number | null;
-  pendingChanges: boolean;
+  activeVersion: number | null;
+  unsnapshottedChanges: boolean;
+  versionCount: number;
   steps: StepView[];
 }
 
 export interface ServerContext {
-  envs: Record<EnvName, RuntimeEnv>;
-  reload: (env: EnvName) => Promise<void>;
+  runtime: Runtime;
+  reload: () => Promise<void>;
   log: (message: string) => void;
   actor: string;
+  authEnabled: boolean;
   activeStreams: Set<ServerResponse>;
-  emitter: (envName: EnvName) => (name: string, payload: unknown) => string[];
-  describe: (env: RuntimeEnv, workflow: Workflow) => WorkflowView;
-  findWorkflow: (env: RuntimeEnv, name: string) => Workflow | undefined;
-  requireEditable: (res: ServerResponse, env: RuntimeEnv) => boolean;
-  requireWorkflow: (res: ServerResponse, env: RuntimeEnv, name: string) => Workflow | undefined;
+  emitter: (name: string, payload: unknown) => string[];
+  describe: (workflow: Workflow) => WorkflowView;
+  findWorkflow: (name: string) => Workflow | undefined;
+  requireWorkflow: (res: ServerResponse, name: string) => Workflow | undefined;
   enqueueRun: (
     res: ServerResponse,
-    env: RuntimeEnv,
     workflow: Workflow,
     event: Event
   ) => DispatchResult | null;
-  applyWorkflowEdits: (env: RuntimeEnv, workflow: Workflow) => void;
+  applyWorkflowEdits: (workflow: Workflow) => void;
   webhookRoutes: () => WebhookRoute[];
   findWebhook: (path: string) => WebhookRoute | undefined;
 }
@@ -97,32 +86,23 @@ export interface RouteRequest {
   url: URL;
   method: string;
   path: string;
-  env: RuntimeEnv;
   ctx: ServerContext;
 }
 
 export function createServerContext(options: {
-  envs: Record<EnvName, RuntimeEnv>;
-  reload: (env: EnvName) => Promise<void>;
+  runtime: Runtime;
+  reload: () => Promise<void>;
   log: (message: string) => void;
   actor: string;
+  authEnabled: boolean;
 }): ServerContext {
-  const emitters = new Map<EnvName, (name: string, payload: unknown) => string[]>();
   const activeStreams = new Set<ServerResponse>();
+  const emit = createEmitter(options.runtime, options.log);
 
-  const emitter = (envName: EnvName): ((name: string, payload: unknown) => string[]) => {
-    let emit = emitters.get(envName);
-    if (!emit) {
-      emit = createEmitter(options.envs[envName], options.log);
-      emitters.set(envName, emit);
-    }
-    return emit;
-  };
+  const findWorkflow = (name: string): Workflow | undefined =>
+    options.runtime.workflows.find((candidate) => candidate.name === name);
 
-  const findWorkflow = (env: RuntimeEnv, name: string): Workflow | undefined =>
-    env.workflows.find((candidate) => candidate.name === name);
-
-  const stepViewsFor = (env: RuntimeEnv, workflow: Workflow): StepView[] => {
+  const stepViewsFor = (workflow: Workflow): StepView[] => {
     if (workflow.declarative) {
       return (workflow.steps ?? []).map((step) => ({
         name: step.name,
@@ -140,9 +120,9 @@ export function createServerContext(options: {
         file: step.file ?? null,
       }));
     }
-    const last = env.store.listRuns(workflow.name, 1)[0];
-    const detail = last ? env.store.getRun(last.id) : undefined;
-    return (detail?.steps ?? []).map((step) => ({
+    const last = options.runtime.store.listRuns(workflow.name, 1)[0];
+    const detail = last ? options.runtime.store.getRun(last.id) : undefined;
+    const fromRun = (detail?.steps ?? []).map<StepView>((step) => ({
       name: step.step,
       kind: "code",
       language: step.language ?? "node",
@@ -157,83 +137,99 @@ export function createServerContext(options: {
       editable: false,
       file: null,
     }));
+    if (fromRun.some((step) => step.code.trim().length > 0)) return fromRun;
+
+    // Before the first run (or when a run captured no source), show the
+    // workflow module itself as a read-only preview.
+    if (!workflow.source) return fromRun;
+    try {
+      const file = join(workflowsDir(), basename(workflow.source));
+      if (!existsSync(file)) return fromRun;
+      const code = readFileSync(file, "utf8");
+      if (!code) return fromRun;
+      return [
+        {
+          name: workflow.name,
+          kind: "code",
+          language: workflow.source.endsWith(".py") ? "python" : "node",
+          code,
+          delayMs: null,
+          packages: null,
+          env: null,
+          retries: null,
+          timeoutMs: null,
+          condition: null,
+          continueOnError: false,
+          editable: false,
+          file: workflow.source,
+        },
+      ];
+    } catch {
+      return fromRun;
+    }
   };
 
-  const webhookUrls = (env: EnvName, workflow: Workflow): WorkflowView["webhooks"] => {
+  const webhookUrls = (workflow: Workflow): WorkflowView["webhooks"] => {
     const result: WorkflowView["webhooks"] = [];
     for (const trigger of workflow.triggers) {
       if (trigger.type !== "webhook") continue;
       const base = webhookBase(trigger);
-      const url = webhookPath(trigger, env);
-      if (!base || !url) continue;
+      if (!base) continue;
       result.push({
         path: base,
-        url,
+        url: base,
         method: trigger.method?.toUpperCase() ?? "ANY",
       });
     }
     return result;
   };
 
-  const describe = (env: RuntimeEnv, workflow: Workflow): WorkflowView => {
-    const queue = queueSnapshot(env.name, workflow);
+  const describe = (workflow: Workflow): WorkflowView => {
+    const { store } = options.runtime;
+    const meta = store.getWorkflowMeta(workflow.name);
+    const activeVersion = meta?.activeVersion ?? null;
+    const declarative = Boolean(workflow.declarative);
     return {
       name: workflow.name,
-      env: env.name,
       description: workflow.description ?? null,
+      enabled: workflow.enabled !== false,
       source: workflow.source ?? null,
       triggers: workflow.triggers,
-      webhooks: webhookUrls(env.name, workflow),
+      webhooks: webhookUrls(workflow),
       concurrency: workflow.concurrency ?? 1,
       maxQueue: workflow.maxQueue ?? 100,
       timeoutMs: workflow.timeoutMs ?? 60_000,
       syncResponse: Boolean(workflow.syncResponse),
-      queue,
-      lastRun: env.store.listRuns(workflow.name, 1)[0] ?? null,
-      editable: env.name === "development" && Boolean(workflow.declarative),
-      declarative: Boolean(workflow.declarative),
-      deployedVersion: deployedVersionOf(options.envs, workflow.name),
-      pendingChanges: env.name === "development" && pendingChanges(options.envs, workflow),
-      steps: stepViewsFor(env, workflow),
+      queue: queueSnapshot(workflow),
+      lastRun: store.listRuns(workflow.name, 1)[0] ?? null,
+      editable: declarative,
+      declarative,
+      activeVersion,
+      unsnapshottedChanges: declarative ? hasUnsavedSnapshotChanges(options.runtime, workflow) : false,
+      versionCount: store.listVersions(workflow.name).length,
+      steps: stepViewsFor(workflow),
     };
   };
 
   const webhookRoutes = (): WebhookRoute[] => {
     const routes: WebhookRoute[] = [];
-    for (const envName of ENVIRONMENTS) {
-      const env = options.envs[envName];
-      for (const workflow of env.workflows) {
-        for (const trigger of workflow.triggers) {
-          if (trigger.type !== "webhook") continue;
-          const path = webhookPath(trigger, envName);
-          if (!path) continue;
-          routes.push({ env: envName, workflow, trigger, method: trigger.method, path });
-        }
+    for (const workflow of options.runtime.workflows) {
+      for (const trigger of workflow.triggers) {
+        if (trigger.type !== "webhook") continue;
+        const path = webhookBase(trigger);
+        if (!path) continue;
+        routes.push({ workflow, trigger, method: trigger.method, path });
       }
     }
     return routes;
   };
 
   const findWebhook = (path: string): WebhookRoute | undefined => {
-    for (const envName of ENVIRONMENTS) {
-      const env = options.envs[envName];
-      for (const workflow of env.workflows) {
-        for (const trigger of workflow.triggers) {
-          if (trigger.type !== "webhook") continue;
-          if (webhookPath(trigger, envName) === path) {
-            return { env: envName, workflow, trigger, method: trigger.method, path };
-          }
-        }
-      }
-    }
-    for (const envName of ENVIRONMENTS) {
-      const env = options.envs[envName];
-      for (const workflow of env.workflows) {
-        for (const trigger of workflow.triggers) {
-          if (trigger.type !== "webhook") continue;
-          if (webhookBase(trigger) === path) {
-            return { env: envName, workflow, trigger, method: trigger.method, path };
-          }
+    for (const workflow of options.runtime.workflows) {
+      for (const trigger of workflow.triggers) {
+        if (trigger.type !== "webhook") continue;
+        if (webhookBase(trigger) === path) {
+          return { workflow, trigger, method: trigger.method, path };
         }
       }
     }
@@ -242,14 +238,10 @@ export function createServerContext(options: {
 
   const enqueueRun = (
     res: ServerResponse,
-    env: RuntimeEnv,
     workflow: Workflow,
     event: Event
   ): DispatchResult | null => {
-    const queued = dispatch(env.store, workflow, event, {
-      env: env.name,
-      emit: emitter(env.name),
-    });
+    const queued = dispatch(options.runtime.store, workflow, event, { emit });
     if (!queued) {
       res.setHeader("retry-after", "5");
       sendJson(res, 429, { error: "queue_full", retryAfter: 5 });
@@ -257,73 +249,50 @@ export function createServerContext(options: {
     return queued;
   };
 
-  const requireEditable = (res: ServerResponse, env: RuntimeEnv): boolean => {
-    if (env.name === "development") return true;
-    sendJson(res, 403, {
-      error: "production is read-only; edit and deploy from the development environment",
-    });
-    return false;
-  };
-
-  const requireWorkflow = (
-    res: ServerResponse,
-    env: RuntimeEnv,
-    name: string
-  ): Workflow | undefined => {
-    const workflow = findWorkflow(env, name);
+  const requireWorkflow = (res: ServerResponse, name: string): Workflow | undefined => {
+    const workflow = findWorkflow(name);
     if (!workflow) {
-      sendJson(res, 404, { error: `unknown workflow "${name}" in ${env.name}` });
+      sendJson(res, 404, { error: `unknown workflow "${name}"` });
       return undefined;
     }
     return workflow;
   };
 
-  const applyWorkflowEdits = (env: RuntimeEnv, workflow: Workflow): void => {
-    const meta = env.store.getWorkflowMeta(workflow.name);
-    if (workflow.declarative && meta) {
-      workflow.description = meta.description ?? undefined;
-      workflow.triggers = meta.triggers.length > 0 ? meta.triggers : [{ type: "manual" }];
-      workflow.timeoutMs = meta.timeoutMs ?? undefined;
-      workflow.concurrency = meta.concurrency ?? undefined;
-      workflow.maxQueue = meta.maxQueue ?? undefined;
-      workflow.syncResponse = meta.syncResponse ?? undefined;
-      applySteps(workflow, readSteps(env.store, workflow.name));
+  const applyWorkflowEdits = (workflow: Workflow): void => {
+    const meta = options.runtime.store.getWorkflowMeta(workflow.name);
+    if (workflow.declarative) {
+      if (meta) {
+        workflow.description = meta.description ?? undefined;
+        workflow.triggers = meta.triggers.length > 0 ? meta.triggers : [{ type: "manual" }];
+        workflow.timeoutMs = meta.timeoutMs ?? undefined;
+        workflow.concurrency = meta.concurrency ?? undefined;
+        workflow.maxQueue = meta.maxQueue ?? undefined;
+        workflow.syncResponse = meta.syncResponse ?? undefined;
+        workflow.enabled = meta.enabled;
+      }
+      applySteps(workflow, readSteps(options.runtime.store, workflow.name));
       return;
     }
-    applySteps(workflow, readSteps(env.store, workflow.name));
+    // Code-first bodies live in their .ts files; metadata overrides never replace the body.
     applyMeta(workflow, meta);
   };
 
   return {
-    envs: options.envs,
+    runtime: options.runtime,
     reload: options.reload,
     log: options.log,
     actor: options.actor,
+    authEnabled: options.authEnabled,
     activeStreams,
-    emitter,
+    emitter: emit,
     describe,
     findWorkflow,
-    requireEditable,
     requireWorkflow,
     enqueueRun,
     applyWorkflowEdits,
     webhookRoutes,
     findWebhook,
   };
-}
-
-export function resolveEnv(
-  envs: Record<EnvName, RuntimeEnv>,
-  req: IncomingMessage,
-  url: URL
-): RuntimeEnv | null {
-  const header = req.headers["x-flowkit-env"];
-  const raw =
-    url.searchParams.get("env") ??
-    (typeof header === "string" ? header : undefined) ??
-    DEFAULT_ENV;
-  if (!isEnvName(raw)) return null;
-  return envs[raw];
 }
 
 export function validateTriggers(input: unknown): Trigger[] {
@@ -436,24 +405,21 @@ export function validateTriggers(input: unknown): Trigger[] {
 }
 
 export function assertNoRouteConflicts(
-  env: RuntimeEnv,
+  runtime: Runtime,
   workflowName: string,
   triggers: Trigger[]
 ): void {
   const seen = new Map<string, string>();
-  for (const workflow of env.workflows) {
+  for (const workflow of runtime.workflows) {
     const candidate = workflow.name === workflowName ? triggers : workflow.triggers;
     for (const trigger of candidate) {
       const base = webhookBase(trigger);
       if (!base) continue;
-      const variants = [base, webhookPath(trigger, env.name) ?? base];
-      for (const variant of variants) {
-        const existing = seen.get(variant);
-        if (existing && existing !== workflow.name) {
-          throw new Error(`webhook path ${variant} is already used by workflow "${existing}"`);
-        }
-        seen.set(variant, workflow.name);
+      const existing = seen.get(base);
+      if (existing && existing !== workflow.name) {
+        throw new Error(`webhook path ${base} is already used by workflow "${existing}"`);
       }
+      seen.set(base, workflow.name);
     }
   }
 }
@@ -524,7 +490,7 @@ export function defaultStepCode(): string {
 `;
 }
 
-export function triggerKey(trigger: Trigger): string {
+function triggerKey(trigger: Trigger): string {
   switch (trigger.type) {
     case "webhook":
       return `webhook:${trigger.method ?? "ANY"} ${trigger.path}`;

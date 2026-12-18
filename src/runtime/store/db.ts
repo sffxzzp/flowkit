@@ -54,6 +54,7 @@ CREATE TABLE IF NOT EXISTS workflows (
   concurrency INTEGER,
   max_queue INTEGER,
   sync_response INTEGER,
+  enabled INTEGER NOT NULL DEFAULT 1,
   deployed_version INTEGER,
   source TEXT,
   created_at TEXT NOT NULL,
@@ -223,6 +224,11 @@ export class StoreDb {
       this.db.exec("ALTER TABLE workflow_steps ADD COLUMN env TEXT");
     }
 
+    const workflowCols = this.columns("workflows");
+    if (!workflowCols.has("enabled")) {
+      this.db.exec("ALTER TABLE workflows ADD COLUMN enabled INTEGER NOT NULL DEFAULT 1");
+    }
+
     const seededCols = this.columns("workflow_seeded");
     if (!seededCols.has("dismissed")) {
       this.db.exec("ALTER TABLE workflow_seeded ADD COLUMN dismissed INTEGER NOT NULL DEFAULT 0");
@@ -293,7 +299,7 @@ export class StoreDb {
       `);
     }
 
-    this.db.exec("PRAGMA user_version = 2;");
+    this.db.exec("PRAGMA user_version = 3;");
   }
 
   transaction<T>(fn: () => T): T {

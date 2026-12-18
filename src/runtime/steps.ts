@@ -13,7 +13,7 @@ import { fromJson } from "./store/types.ts";
 import type { StepWriteInput, Store, StoredStep, WorkflowMeta } from "./store.ts";
 
 /** Inline code, or the contents of the step's script file. */
-export function sourceOf(def: WorkflowStepDef): string {
+function sourceOf(def: WorkflowStepDef): string {
   if (def.code !== undefined) return def.code;
   if (!def.file) return "";
   try {
@@ -72,6 +72,7 @@ export function applySteps(workflow: Workflow, steps: WorkflowStepDef[]): void {
  */
 export function applyMeta(workflow: Workflow, meta: WorkflowMeta | undefined): void {
   if (!meta) return;
+  workflow.enabled = meta.enabled;
   if (meta.description !== null) workflow.description = meta.description;
   if (meta.triggers.length > 0) workflow.triggers = meta.triggers;
   if (meta.timeoutMs !== null) workflow.timeoutMs = meta.timeoutMs;
@@ -86,6 +87,7 @@ export function workflowFromStore(store: Store, meta: WorkflowMeta): Workflow {
   const workflow: Workflow = {
     name: meta.workflow,
     description: meta.description ?? undefined,
+    enabled: meta.enabled,
     triggers: meta.triggers.length > 0 ? meta.triggers : [{ type: "manual" }],
     timeoutMs: meta.timeoutMs ?? undefined,
     concurrency: meta.concurrency ?? undefined,
@@ -148,7 +150,7 @@ export function readSteps(store: Store, workflow: string): WorkflowStepDef[] {
 /** Effective workflow metadata, excluding version bookkeeping fields. */
 export function metaSnapshot(
   workflow: Workflow
-): Omit<WorkflowMeta, "updatedAt" | "deployedVersion"> {
+): Omit<WorkflowMeta, "updatedAt" | "activeVersion"> {
   return {
     workflow: workflow.name,
     description: workflow.description ?? null,
@@ -157,6 +159,7 @@ export function metaSnapshot(
     concurrency: workflow.concurrency ?? null,
     maxQueue: workflow.maxQueue ?? null,
     syncResponse: workflow.syncResponse ?? null,
+    enabled: workflow.enabled !== false,
     source: workflow.source ?? null,
   };
 }
@@ -173,6 +176,7 @@ export function workflowSourceFor(
   return workflowSource({
     name,
     description: workflow.description ?? null,
+    enabled: workflow.enabled !== false,
     triggers: workflow.triggers,
     timeoutMs: workflow.timeoutMs ?? null,
     concurrency: workflow.concurrency ?? null,
@@ -182,9 +186,10 @@ export function workflowSourceFor(
   });
 }
 
-export function workflowSource(input: {
+function workflowSource(input: {
   name: string;
   description?: string | null;
+  enabled?: boolean | null;
   triggers: Trigger[];
   timeoutMs?: number | null;
   concurrency?: number | null;
@@ -220,6 +225,7 @@ export function workflowSource(input: {
     }),
   };
   if (input.description) config.description = input.description;
+  if (input.enabled === false) config.enabled = false;
   if (input.timeoutMs !== null && input.timeoutMs !== undefined) config.timeoutMs = input.timeoutMs;
   if (input.concurrency !== null && input.concurrency !== undefined) {
     config.concurrency = input.concurrency;

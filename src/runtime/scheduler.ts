@@ -6,12 +6,9 @@ import { logStructured } from "./log.ts";
 import type { Store } from "./store.ts";
 
 export interface SchedulerOptions {
-  env: string;
   store: Store;
   workflows: Workflow[];
   emit?: (name: string, payload: unknown) => string[];
-  /** Set false to run only the suspension loop (development environment). */
-  dispatchTriggers?: boolean;
   log?: (message: string) => void;
 }
 
@@ -32,22 +29,28 @@ export function cronNextRuns(schedule: string, timezone?: string, count = 5): Da
   }
 }
 
-function cronStateKey(env: string, workflow: string, schedule: string, timezone?: string): string {
-  const hash = createHash("sha1").update(`${schedule}|${timezone ?? ""}`).digest("hex").slice(0, 12);
-  return `_cron:${env}:${workflow}:${hash}`;
+function cronStateHash(schedule: string, timezone?: string): string {
+  return createHash("sha1").update(`${schedule}|${timezone ?? ""}`).digest("hex").slice(0, 12);
+}
+
+function cronStateKey(workflow: string, schedule: string, timezone?: string): string {
+  return `_cron:${workflow}:${cronStateHash(schedule, timezone)}`;
+}
+
+function legacyCronStateKey(workflow: string, schedule: string, timezone?: string): string {
+  return `_cron:production:${workflow}:${cronStateHash(schedule, timezone)}`;
 }
 
 /**
- * Runs cron triggers, HTTP poll sources and due suspensions. Only the
- * production environment is scheduled by default; the development environment
- * is driven manually from the builder.
+ * Runs cron triggers, HTTP poll sources and due suspensions. Paused workflows
+ * are skipped for cron, poll and event triggers; manual runs and due
+ * suspensions continue to work so paused workflows can still be debugged.
  */
 export function startScheduler(options: SchedulerOptions): SchedulerHandle {
   const log = options.log ?? ((message: string) => console.log(message));
   const dropped = (workflow: Workflow, event: string): void => {
     logStructured("queue full, event dropped", {
       level: "warn",
-      env: options.env,
       workflow: workflow.name,
       event,
     });
@@ -66,11 +69,11 @@ export function startScheduler(options: SchedulerOptions): SchedulerHandle {
 
   function build(): void {
     stopJobs();
-    if (options.dispatchTriggers === false) return;
     for (const workflow of workflows) {
+      if (workflow.enabled === false) continue;
       for (const trigger of workflow.triggers) {
         if (trigger.type === "cron") {
-          const stateKey = cronStateKey(options.env, workflow.name, trigger.schedule, trigger.timezone);
+          const stateKey = cronStateKey(workflow.name, trigger.schedule, trigger.timezone);
           const fire = (payload: Record<string, unknown>): void => {
             const event: Event = {
               id: newEventId(),
@@ -81,7 +84,6 @@ export function startScheduler(options: SchedulerOptions): SchedulerHandle {
               query: {},
             };
             const run = dispatch(options.store, workflow, event, {
-              env: options.env,
               emit: options.emit,
             });
             if (!run) {
@@ -90,7 +92,6 @@ export function startScheduler(options: SchedulerOptions): SchedulerHandle {
             }
             options.store.setSetting(stateKey, new Date().toISOString());
             logStructured(`started ${run.runId}`, {
-              env: options.env,
               workflow: workflow.name,
               runId: run.runId,
               event: "cron",
@@ -98,7 +99,6 @@ export function startScheduler(options: SchedulerOptions): SchedulerHandle {
             run.done
               .then((result) =>
                 logStructured(`${result.id} ${result.status} (${result.durationMs}ms)`, {
-                  env: options.env,
                   workflow: workflow.name,
                   runId: result.id,
                   event: "cron",
@@ -107,7 +107,6 @@ export function startScheduler(options: SchedulerOptions): SchedulerHandle {
               .catch((err: unknown) =>
                 logStructured(String(err), {
                   level: "error",
-                  env: options.env,
                   workflow: workflow.name,
                   event: "cron",
                 })
@@ -122,7 +121,13 @@ export function startScheduler(options: SchedulerOptions): SchedulerHandle {
           jobs.push(job);
 
           if (trigger.catchUp) {
-            const last = options.store.getSetting(stateKey);
+            // Fall back to the legacy production-scoped key once so old catch-up
+            // state survives the single-environment upgrade.
+            const last =
+              options.store.getSetting(stateKey) ??
+              options.store.getSetting(
+                legacyCronStateKey(workflow.name, trigger.schedule, trigger.timezone)
+              );
             const lastAt = last ? Date.parse(last) : NaN;
             if (Number.isFinite(lastAt)) {
               const calculator = new Cron(trigger.schedule, {
@@ -134,7 +139,6 @@ export function startScheduler(options: SchedulerOptions): SchedulerHandle {
               if (missed && missed.getTime() <= Date.now() + 50) {
                 logStructured(`missed ${missed.toISOString()}, catching up once`, {
                   level: "warn",
-                  env: options.env,
                   workflow: workflow.name,
                   event: "cron",
                 });
@@ -152,7 +156,7 @@ export function startScheduler(options: SchedulerOptions): SchedulerHandle {
             `"${trigger.schedule}"${trigger.timezone ? ` (${trigger.timezone})` : ""}, next ${
               next ? next.toISOString() : "never"
             }`,
-            { env: options.env, workflow: workflow.name, event: "cron" }
+            { workflow: workflow.name, event: "cron" }
           );
         } else if (trigger.type === "poll") {
           const interval = Math.max(10, trigger.interval || 60) * 1000;
@@ -173,7 +177,7 @@ export function startScheduler(options: SchedulerOptions): SchedulerHandle {
   }
 
   async function pollOnce(workflow: Workflow, trigger: PollTrigger): Promise<void> {
-    if (stopped) return;
+    if (stopped || workflow.enabled === false) return;
     const key = pollKey(workflow, trigger);
     if (pollInFlight.has(key)) return;
     pollInFlight.add(key);
@@ -235,7 +239,6 @@ export function startScheduler(options: SchedulerOptions): SchedulerHandle {
           name: trigger.name,
         };
         const run = dispatch(options.store, workflow, event, {
-          env: options.env,
           emit: options.emit,
         });
         if (!run) {
@@ -243,7 +246,6 @@ export function startScheduler(options: SchedulerOptions): SchedulerHandle {
           return;
         }
         logStructured(`new item → ${run.runId}`, {
-          env: options.env,
           workflow: workflow.name,
           runId: run.runId,
           event: "poll",
@@ -272,7 +274,6 @@ export function startScheduler(options: SchedulerOptions): SchedulerHandle {
       if (!event) continue;
       resuming.add(suspension.runId);
       const run = dispatch(options.store, workflow, event, {
-        env: options.env,
         runId: suspension.runId,
         resume: true,
         emit: options.emit,

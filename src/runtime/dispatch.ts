@@ -11,7 +11,7 @@ let globalActive = 0;
 let globalRejected = 0;
 const globalWaiting: Array<() => void> = [];
 
-export function newRunId(): string {
+function newRunId(): string {
   return `run_${randomUUID().replace(/-/g, "")}`;
 }
 
@@ -19,8 +19,8 @@ export function newEventId(prefix = "evt"): string {
   return `${prefix}_${randomUUID().replace(/-/g, "")}`;
 }
 
-export function forgetQueue(env: string, workflow: string): void {
-  queues.delete(`${env}:${workflow}`);
+export function forgetQueue(workflow: string): void {
+  queues.delete(workflow);
 }
 
 /** 0 (default) means no global cap; positive values cap concurrent + queued runs across workflows. */
@@ -59,8 +59,8 @@ function releaseGlobalSlot(): void {
   }
 }
 
-export function queueFor(env: string, workflow: Workflow): WorkflowQueue {
-  const key = `${env}:${workflow.name}`;
+function queueFor(workflow: Workflow): WorkflowQueue {
+  const key = workflow.name;
   let queue = queues.get(key);
   if (!queue) {
     queue = new WorkflowQueue(workflow.concurrency ?? 1, workflow.maxQueue ?? 100);
@@ -71,11 +71,8 @@ export function queueFor(env: string, workflow: Workflow): WorkflowQueue {
   return queue;
 }
 
-export function queueSnapshot(
-  env: string,
-  workflow: Workflow
-): ReturnType<WorkflowQueue["snapshot"]> {
-  return queueFor(env, workflow).snapshot();
+export function queueSnapshot(workflow: Workflow): ReturnType<WorkflowQueue["snapshot"]> {
+  return queueFor(workflow).snapshot();
 }
 
 export interface DispatchOptions extends RunOptions {
@@ -106,11 +103,10 @@ export function dispatch(
   store: Store,
   workflow: Workflow,
   event: Event,
-  options: DispatchOptions
+  options: DispatchOptions = {}
 ): DispatchResult | null {
-  const env = options.env;
   const runId = options.runId ?? newRunId();
-  const queue = queueFor(env, workflow);
+  const queue = queueFor(workflow);
   const stats = globalQueueStats();
 
   if (!options.resume && globalLimit > 0 && stats.active + stats.pending >= globalLimit) {
@@ -138,7 +134,7 @@ export function dispatch(
   const done = queue.enqueue(async () => {
     await acquireGlobalSlot();
     try {
-      return await execute(store, workflow, event, { ...options, env, runId, queued: !options.resume });
+      return await execute(store, workflow, event, { ...options, runId, queued: !options.resume });
     } finally {
       releaseGlobalSlot();
     }

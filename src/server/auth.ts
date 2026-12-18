@@ -149,34 +149,212 @@ function escapeHtml(value: string): string {
   }[ch] ?? ch));
 }
 
-export function loginPage(error?: string): string {
+export type LoginLang = "zh" | "en";
+
+/** Pick the initial login page language from Accept-Language. */
+export function loginLangFromHeader(header: string | undefined): LoginLang {
+  if (!header) return "en";
+  let best: { lang: LoginLang; q: number } | null = null;
+  for (const part of header.split(",")) {
+    const [rawTag, ...params] = part.trim().split(";");
+    const tag = rawTag.trim().toLowerCase();
+    const lang: LoginLang | null = tag === "zh" || tag.startsWith("zh-") ? "zh" : tag === "en" || tag.startsWith("en-") ? "en" : null;
+    if (!lang) continue;
+    let q = 1;
+    for (const param of params) {
+      const match = /^\s*q\s*=\s*([0-9.]+)\s*$/i.exec(param);
+      if (match) q = Number(match[1]);
+    }
+    if (!Number.isFinite(q) || q <= 0) continue;
+    if (!best || q > best.q) best = { lang, q };
+    if (best.lang === "zh" || best.lang === "en") {
+      if (q === 1) break;
+    }
+  }
+  return best?.lang ?? "en";
+}
+
+const LOGIN_TEXT: Record<LoginLang, Record<string, string>> = {
+  en: {
+    title: "flowkit · sign in",
+    badge: "fk",
+    brand: "flowkit",
+    heading: "Sign in to flowkit",
+    subtitle: "Enter the builder token configured for this instance.",
+    label: "Access token",
+    placeholder: "Paste your token",
+    submit: "Sign in",
+    footer: "Self-hosted automation runtime",
+    toggle: "中文",
+    invalid: "That token is not valid.",
+    origin: "Cross-origin sign-in is not allowed.",
+  },
+  zh: {
+    title: "flowkit · 登录",
+    badge: "fk",
+    brand: "flowkit",
+    heading: "登录 flowkit",
+    subtitle: "输入此实例配置的访问令牌。",
+    label: "访问令牌",
+    placeholder: "粘贴你的令牌",
+    submit: "登录",
+    footer: "自托管自动化运行时",
+    toggle: "EN",
+    invalid: "令牌无效。",
+    origin: "不允许跨站登录。",
+  },
+};
+
+function localizeLoginError(error: string | undefined, lang: LoginLang): string | undefined {
+  if (!error) return undefined;
+  if (lang === "zh") {
+    if (error === LOGIN_TEXT.en.invalid) return LOGIN_TEXT.zh.invalid;
+    if (error === LOGIN_TEXT.en.origin) return LOGIN_TEXT.zh.origin;
+  }
+  return error;
+}
+
+export function loginPage(error?: string, lang: LoginLang = "en"): string {
+  const text = LOGIN_TEXT[lang] ?? LOGIN_TEXT.en;
+  const message = localizeLoginError(error, lang);
+  const dict = JSON.stringify(LOGIN_TEXT).replace(/</g, "\\u003c");
   return `<!doctype html>
-<html lang="en">
+<html lang="${lang === "zh" ? "zh-CN" : "en"}">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>flowkit · sign in</title>
+  <title>${escapeHtml(text.title)}</title>
+  <script>try{var t=localStorage.getItem("flowkit.theme")==="light"?"light":"dark";document.documentElement.dataset.theme=t;var l=localStorage.getItem("flowkit.lang");if(l==="zh"||l==="en")document.documentElement.dataset.lang=l;}catch(e){document.documentElement.dataset.theme="dark";}</script>
   <style>
-    :root { color-scheme: light dark; }
-    body { margin: 0; min-height: 100vh; display: grid; place-items: center; font: 15px/1.5 ui-sans-serif, system-ui, sans-serif; background: #0f1115; color: #e6e8ee; }
-    form { width: min(360px, calc(100vw - 32px)); padding: 28px; border: 1px solid #2a2f3a; border-radius: 14px; background: #161a21; }
-    h1 { margin: 0 0 4px; font-size: 20px; }
-    p { margin: 0 0 18px; color: #9aa3b2; font-size: 13px; }
-    label { display: block; font-size: 12px; text-transform: uppercase; letter-spacing: .08em; color: #9aa3b2; margin-bottom: 6px; }
-    input { width: 100%; box-sizing: border-box; padding: 10px 12px; border-radius: 8px; border: 1px solid #333a47; background: #0f1319; color: inherit; font: inherit; }
-    button { margin-top: 14px; width: 100%; padding: 10px 12px; border: 0; border-radius: 8px; background: #3b82f6; color: #fff; font: inherit; font-weight: 600; cursor: pointer; }
-    .error { margin-top: 12px; color: #f87171; font-size: 13px; }
+    :root, [data-theme="dark"] {
+      color-scheme: dark;
+      --bg-canvas: #09090b; --bg-surface: #12131a; --border-subtle: rgba(255,255,255,.07);
+      --border-default: rgba(255,255,255,.12); --border-strong: rgba(255,255,255,.22);
+      --text-primary: #f4f4f8; --text-secondary: #a1a1b5; --text-muted: #6c6d82;
+      --accent: #6366f1; --accent-2: #06b6d4;
+      --accent-gradient: linear-gradient(135deg, #6366f1 0%, #3b82f6 52%, #06b6d4 100%);
+      --glass-bg: rgba(18,19,26,.82); --input-bg: rgba(9,9,11,.65);
+      --shadow-card: 0 24px 60px -20px rgba(0,0,0,.75), inset 0 1px 0 rgba(255,255,255,.06);
+      --error: #fda4af; --error-soft: rgba(244,63,94,.14);
+    }
+    [data-theme="light"] {
+      color-scheme: light;
+      --bg-canvas: #f6f7fb; --bg-surface: #ffffff; --border-subtle: rgba(15,23,42,.07);
+      --border-default: rgba(15,23,42,.12); --border-strong: rgba(15,23,42,.22);
+      --text-primary: #0f172a; --text-secondary: #475569; --text-muted: #94a3b8;
+      --accent: #4f46e5; --accent-2: #0891b2;
+      --accent-gradient: linear-gradient(135deg, #4f46e5 0%, #2563eb 55%, #0891b2 100%);
+      --glass-bg: rgba(255,255,255,.86); --input-bg: #ffffff;
+      --shadow-card: 0 24px 50px -22px rgba(15,23,42,.22), 0 1px 2px rgba(15,23,42,.06);
+      --error: #be123c; --error-soft: rgba(225,29,72,.09);
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0; min-height: 100vh; display: grid; place-items: center; padding: 24px;
+      font: 14px/1.5 Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
+      color: var(--text-primary);
+      background: radial-gradient(60% 320px at 50% 0%, rgba(99,102,241,.18), transparent 72%), var(--bg-canvas);
+      transition: background .2s, color .2s;
+    }
+    .lang-btn {
+      position: fixed; top: 18px; right: 20px; height: 30px; padding: 0 12px;
+      border-radius: 999px; border: 1px solid var(--border-default);
+      background: var(--glass-bg); color: var(--text-secondary); font: inherit; font-size: 12px;
+      font-weight: 600; cursor: pointer; backdrop-filter: blur(10px);
+      transition: border-color .15s, color .15s;
+    }
+    .lang-btn:hover { border-color: var(--border-strong); color: var(--text-primary); }
+    .card {
+      width: min(390px, 100%); padding: 32px;
+      background: var(--glass-bg); border: 1px solid var(--border-default);
+      border-radius: 18px; box-shadow: var(--shadow-card); backdrop-filter: blur(18px);
+    }
+    .brand { display: flex; align-items: center; gap: 10px; margin-bottom: 24px; }
+    .mark {
+      width: 36px; height: 36px; border-radius: 10px; display: grid; place-items: center;
+      background: var(--accent-gradient); color: #fff; font-weight: 800; font-size: 13px;
+      letter-spacing: -.03em; box-shadow: 0 8px 22px -8px rgba(99,102,241,.75);
+    }
+    .brand-name { font-size: 16px; font-weight: 700; letter-spacing: -.02em; }
+    h1 { margin: 0 0 6px; font-size: 22px; font-weight: 700; letter-spacing: -.025em; }
+    p.sub { margin: 0 0 22px; color: var(--text-secondary); font-size: 13px; }
+    label { display: block; font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: .09em; color: var(--text-muted); margin-bottom: 7px; }
+    input {
+      width: 100%; height: 42px; padding: 0 13px; border-radius: 10px;
+      border: 1px solid var(--border-default); background: var(--input-bg);
+      color: var(--text-primary); font: inherit; outline: none;
+      transition: border-color .15s, box-shadow .15s;
+    }
+    input:focus { border-color: var(--accent); box-shadow: 0 0 0 3px rgba(99,102,241,.22), 0 0 24px -8px rgba(99,102,241,.55); }
+    button[type="submit"] {
+      margin-top: 16px; width: 100%; height: 42px; border: 0; border-radius: 10px;
+      background: var(--accent-gradient); color: #fff; font: inherit; font-weight: 650; font-size: 14px;
+      cursor: pointer; box-shadow: 0 10px 24px -10px rgba(99,102,241,.8);
+      transition: transform .12s, filter .12s;
+    }
+    button[type="submit"]:hover { filter: brightness(1.08); transform: translateY(-1px); }
+    button[type="submit"]:active { transform: scale(.985); }
+    .error {
+      margin-top: 14px; padding: 9px 11px; border-radius: 8px;
+      background: var(--error-soft); border: 1px solid rgba(244,63,94,.25);
+      color: var(--error); font-size: 12.5px;
+    }
+    .foot { margin-top: 22px; text-align: center; color: var(--text-muted); font-size: 11.5px; }
   </style>
 </head>
-<body>
-  <form method="post" action="/auth/login">
-    <h1>flowkit</h1>
-    <p>Enter the builder token configured for this instance.</p>
-    <label for="token">Access token</label>
-    <input id="token" name="token" type="password" autocomplete="current-password" autofocus required>
-    <button type="submit">Sign in</button>
-    ${error ? `<div class="error">${escapeHtml(error)}</div>` : ""}
-  </form>
+<body data-initial-lang="${lang}">
+  <button class="lang-btn" id="lang-toggle" type="button">${escapeHtml(text.toggle)}</button>
+  <main class="card">
+    <div class="brand">
+      <div class="mark">fk</div>
+      <div class="brand-name">flowkit</div>
+    </div>
+    <h1 id="login-heading">${escapeHtml(text.heading)}</h1>
+    <p class="sub" id="login-subtitle">${escapeHtml(text.subtitle)}</p>
+    <form method="post" action="/auth/login">
+      <label for="token" id="login-label">${escapeHtml(text.label)}</label>
+      <input id="token" name="token" type="password" placeholder="${escapeHtml(text.placeholder)}" autocomplete="current-password" autofocus required>
+      <button type="submit" id="login-submit">${escapeHtml(text.submit)}</button>
+      ${message ? `<div class="error" id="login-error" role="alert">${escapeHtml(message)}</div>` : ""}
+    </form>
+    <div class="foot" id="login-foot">${escapeHtml(text.footer)}</div>
+  </main>
+  <script>
+    (function () {
+      var dict = ${dict};
+      var lang = document.documentElement.dataset.lang || "${lang}";
+      var btn = document.getElementById("lang-toggle");
+      function apply(next) {
+        lang = next === "zh" ? "zh" : "en";
+        var t = dict[lang];
+        document.documentElement.lang = lang === "zh" ? "zh-CN" : "en";
+        document.documentElement.dataset.lang = lang;
+        document.title = t.title;
+        document.getElementById("login-heading").textContent = t.heading;
+        document.getElementById("login-subtitle").textContent = t.subtitle;
+        document.getElementById("login-label").textContent = t.label;
+        document.getElementById("token").placeholder = t.placeholder;
+        document.getElementById("login-submit").textContent = t.submit;
+        document.getElementById("login-foot").textContent = t.footer;
+        btn.textContent = t.toggle;
+        var err = document.getElementById("login-error");
+        if (err) {
+          var raw = err.getAttribute("data-raw") || err.textContent;
+          err.setAttribute("data-raw", raw);
+          err.textContent = raw === dict.en.invalid ? t.invalid : raw === dict.en.origin ? t.origin : raw;
+        }
+      }
+      btn.addEventListener("click", function () {
+        var next = lang === "zh" ? "en" : "zh";
+        try { localStorage.setItem("flowkit.lang", next); } catch (e) {}
+        apply(next);
+      });
+      try {
+        var saved = localStorage.getItem("flowkit.lang");
+        if (saved === "zh" || saved === "en") apply(saved);
+      } catch (e) {}
+    })();
+  </script>
 </body>
 </html>`;
 }

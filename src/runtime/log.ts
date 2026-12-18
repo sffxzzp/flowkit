@@ -5,7 +5,6 @@
  */
 export interface LogFields {
   level?: "info" | "warn" | "error";
-  env?: string;
   workflow?: string;
   runId?: string;
   step?: string;
@@ -28,7 +27,6 @@ export function logStructured(message: string, fields: LogFields = {}): void {
     return;
   }
   const prefix = [
-    fields.env ? `[${fields.env}]` : "",
     fields.workflow ? `[${fields.workflow}]` : "",
     fields.step ? `${fields.step}:` : "",
   ]

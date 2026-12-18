@@ -1,101 +1,180 @@
 import { api, state } from "../lib/api.js";
-import { fmtTime, h, openDialog, shortId, toast, topbarTitle, view } from "../lib/dom.js";
+import {
+  copyText,
+  fmtTime,
+  h,
+  openDialog,
+  shortId,
+  t,
+  toast,
+  topbarTitle,
+  view,
+} from "../lib/dom.js";
+
+const TRIGGERS = ["manual", "webhook", "cron", "poll", "event"];
+
+function triggerLabel(type) {
+  const key = `triggers.${type}`;
+  const label = t(key);
+  return label === key ? String(type) : label;
+}
 
 export async function renderEvents() {
-  if (state.workflows.length === 0) state.workflows = await api("/api/workflows");
-  const actions = topbarTitle("Event History", `Workspace · ${state.env}`);
-  actions.innerHTML = `<button class="btn" id="events-refresh">Refresh</button>`;
-  const params = new URLSearchParams({ limit: "50", offset: String(state.events.offset) });
-  if (state.events.workflow) params.set("workflow", state.events.workflow);
-  if (state.events.trigger) params.set("trigger", state.events.trigger);
-  const data = await api(`/api/events?${params.toString()}`);
-  const rows = data.events
+  const [workflows, data] = await Promise.all([
+    api("/api/workflows").catch(() => state.workflows || []),
+    api(`/api/events?${eventsQuery().toString()}`),
+  ]);
+  state.workflows = Array.isArray(workflows) ? workflows : [];
+
+  const actions = topbarTitle(
+    t("events.title"),
+    `<a href="#/">${h(t("nav.workspace"))}</a><span class="sep">/</span><span>${h(t("events.title"))}</span>`
+  );
+  actions.innerHTML = `<button type="button" class="btn" id="events-refresh" data-testid="events-refresh">${h(t("events.refresh"))}</button>`;
+
+  const events = data.events || [];
+  const rows = events
     .map(
-      (event) => `<tr class="clickable" data-event="${h(event.id)}">
-      <td data-label="Time">${h(fmtTime(event.at))}</td>
-      <td data-label="Workflow">${h(event.workflow)}</td>
-      <td data-label="Trigger"><span class="badge gray">${h(event.trigger)}</span>${event.name ? ` ${h(event.name)}` : ""}</td>
-      <td data-label="Method">${h(event.method || "—")}</td>
-      <td data-label="Run">${event.runId ? `<a class="mono" href="#/runs/${encodeURIComponent(event.runId)}">${h(shortId(event.runId))}</a>` : `<span class="muted">dropped</span>`}</td>
+      (event) => `<tr class="clickable" data-event="${h(event.id)}" data-testid="event-row">
+      <td data-label="${h(t("events.colTime"))}">${h(fmtTime(event.at))}</td>
+      <td data-label="${h(t("events.colWorkflow"))}"><a class="workflow-link" href="#/workflows/${encodeURIComponent(event.workflow)}">${h(event.workflow)}</a></td>
+      <td data-label="${h(t("events.colTrigger"))}"><span class="badge purple">${h(triggerLabel(event.trigger))}</span>${event.name ? ` <span class="tag">${h(event.name)}</span>` : ""}</td>
+      <td data-label="${h(t("events.colMethod"))}">${h(event.method || "—")}</td>
+      <td data-label="${h(t("events.colRun"))}">${event.runId ? `<a class="mono" href="#/runs/${encodeURIComponent(event.runId)}">${h(shortId(event.runId))}</a>` : `<span class="badge gray">${h(t("events.dropped"))}</span>`}</td>
     </tr>`
     )
     .join("");
+
   view.innerHTML = `
     <div class="card">
       <div class="card-head">
-        <select id="events-workflow"><option value="">All workflows</option>${state.workflows
-          .map((wf) => `<option value="${h(wf.name)}"${state.events.workflow === wf.name ? " selected" : ""}>${h(wf.name)}</option>`)
-          .join("")}</select>
-        <select id="events-trigger"><option value="">All triggers</option>${["manual", "webhook", "cron", "poll", "event"]
-          .map((t) => `<option value="${t}"${state.events.trigger === t ? " selected" : ""}>${t}</option>`)
-          .join("")}</select>
+        <select id="events-workflow" data-testid="events-workflow-filter" aria-label="${h(t("events.colWorkflow"))}">
+          <option value="">${h(t("events.allWorkflows"))}</option>
+          ${state.workflows
+            .map(
+              (wf) =>
+                `<option value="${h(wf.name)}"${state.events.workflow === wf.name ? " selected" : ""}>${h(wf.name)}</option>`
+            )
+            .join("")}
+        </select>
+        <select id="events-trigger" data-testid="events-trigger-filter" aria-label="${h(t("events.colTrigger"))}">
+          <option value="">${h(t("events.allTriggers"))}</option>
+          ${TRIGGERS.map(
+            (type) =>
+              `<option value="${type}"${state.events.trigger === type ? " selected" : ""}>${h(triggerLabel(type))}</option>`
+          ).join("")}
+        </select>
         <span class="spacer"></span>
-        <span class="meta-line">${data.total} events</span>
+        <span class="meta-line">${h(t("events.total", { count: data.total ?? 0 }))}</span>
       </div>
-      <div class="table-wrap"><table class="rtable">
-        <thead><tr><th>Time</th><th>Workflow</th><th>Trigger</th><th>Method</th><th>Run</th></tr></thead>
-        <tbody>${rows || `<tr><td colspan="5" class="empty">No events yet.</td></tr>`}</tbody>
-      </table></div>
+      <div class="table-wrap">
+        <table class="rtable">
+          <thead><tr>
+            <th>${h(t("events.colTime"))}</th>
+            <th>${h(t("events.colWorkflow"))}</th>
+            <th>${h(t("events.colTrigger"))}</th>
+            <th>${h(t("events.colMethod"))}</th>
+            <th>${h(t("events.colRun"))}</th>
+          </tr></thead>
+          <tbody>${rows || `<tr><td colspan="5" class="empty">${h(t("events.empty"))}</td></tr>`}</tbody>
+        </table>
+      </div>
       <div class="pager">
-        <button class="btn sm" id="events-prev" ${state.events.offset === 0 ? "disabled" : ""}>← Newer</button>
-        <button class="btn sm" id="events-next" ${state.events.offset + data.events.length >= data.total ? "disabled" : ""}>Older →</button>
-        <span class="spacer"></span><span class="meta-line">${data.total ? `${state.events.offset + 1}–${state.events.offset + data.events.length} of ${data.total}` : "0"}</span>
+        <button type="button" class="btn sm" id="events-prev" ${state.events.offset === 0 ? "disabled" : ""}>← ${h(t("events.newer"))}</button>
+        <button type="button" class="btn sm" id="events-next" ${state.events.offset + events.length >= (data.total ?? 0) ? "disabled" : ""}>${h(t("events.older"))} →</button>
+        <span class="spacer"></span>
+        <span class="meta-line">${data.total ? h(t("events.range", { from: state.events.offset + 1, to: state.events.offset + events.length, total: data.total })) : "0"}</span>
       </div>
     </div>`;
+
   const rerender = () => {
     state.events.workflow = document.getElementById("events-workflow").value;
     state.events.trigger = document.getElementById("events-trigger").value;
     state.events.offset = 0;
-    renderEvents();
+    void renderEvents();
   };
-  document.getElementById("events-workflow").addEventListener("change", rerender);
-  document.getElementById("events-trigger").addEventListener("change", rerender);
-  document.getElementById("events-refresh").addEventListener("click", () => renderEvents());
-  document.getElementById("events-prev").addEventListener("click", () => {
+  document.getElementById("events-workflow")?.addEventListener("change", rerender);
+  document.getElementById("events-trigger")?.addEventListener("change", rerender);
+  document.getElementById("events-refresh")?.addEventListener("click", () => void renderEvents());
+  document.getElementById("events-prev")?.addEventListener("click", () => {
     state.events.offset = Math.max(0, state.events.offset - 50);
-    renderEvents();
+    void renderEvents();
   });
-  document.getElementById("events-next").addEventListener("click", () => {
+  document.getElementById("events-next")?.addEventListener("click", () => {
     state.events.offset += 50;
-    renderEvents();
+    void renderEvents();
   });
   view.querySelectorAll("[data-event]").forEach((row) => {
-    row.addEventListener("click", () => openEvent(row.dataset.event));
+    row.addEventListener("click", (event) => {
+      if (event.target.closest("a")) return;
+      void openEvent(row.dataset.event);
+    });
   });
+}
+
+function eventsQuery() {
+  const params = new URLSearchParams({ limit: "50", offset: String(state.events.offset) });
+  if (state.events.workflow) params.set("workflow", state.events.workflow);
+  if (state.events.trigger) params.set("trigger", state.events.trigger);
+  return params;
 }
 
 async function openEvent(id) {
   try {
     const event = await api(`/api/events/${encodeURIComponent(id)}`);
-    await openDialog(
-      `Event ${event.id}`,
+    const payloadText = JSON.stringify(event.payload ?? null, null, 2);
+    const result = await openDialog(
+      t("events.detailTitle", { id: event.id }),
       `<dl class="dl">
-        <dt>Workflow</dt><dd>${h(event.workflow)}</dd>
-        <dt>Trigger</dt><dd>${h(event.trigger)}${event.name ? ` · ${h(event.name)}` : ""}</dd>
-        <dt>Time</dt><dd>${h(fmtTime(event.at))}</dd>
-        <dt>Method</dt><dd>${h(event.method || "—")}</dd>
-        <dt>Run</dt><dd>${event.runId ? `<a class="mono" href="#/runs/${encodeURIComponent(event.runId)}">${h(event.runId)}</a>` : "dropped"}</dd>
+        <dt>${h(t("events.workflow"))}</dt><dd><a class="workflow-link" href="#/workflows/${encodeURIComponent(event.workflow)}">${h(event.workflow)}</a></dd>
+        <dt>${h(t("events.trigger"))}</dt><dd>${h(triggerLabel(event.trigger))}${event.name ? ` · <span class="tag">${h(event.name)}</span>` : ""}</dd>
+        <dt>${h(t("events.time"))}</dt><dd>${h(fmtTime(event.at))}</dd>
+        <dt>${h(t("events.method"))}</dt><dd>${h(event.method || "—")}</dd>
+        <dt>${h(t("events.run"))}</dt><dd>${event.runId ? `<a class="mono" href="#/runs/${encodeURIComponent(event.runId)}">${h(event.runId)}</a>` : h(t("events.dropped"))}</dd>
       </dl>
-      <div class="section-label">Headers</div><pre class="json">${h(JSON.stringify(event.headers, null, 2))}</pre>
-      <div class="section-label">Query</div><pre class="json">${h(JSON.stringify(event.query, null, 2))}</pre>
-      <div class="section-label">Payload</div><pre class="json">${h(JSON.stringify(event.payload, null, 2))}</pre>`,
+      <div>
+        <div class="section-label" style="margin-bottom:5px">${h(t("events.headers"))}</div>
+        <pre class="json">${h(JSON.stringify(event.headers ?? {}, null, 2))}</pre>
+      </div>
+      <div>
+        <div class="section-label" style="margin-bottom:5px">${h(t("events.query"))}</div>
+        <pre class="json">${h(JSON.stringify(event.query ?? {}, null, 2))}</pre>
+      </div>
+      <div>
+        <div class="section-label" style="margin-bottom:5px">${h(t("events.payload"))}</div>
+        <pre class="json" data-testid="event-payload">${h(payloadText)}</pre>
+      </div>`,
       [
-        { label: "Close", value: "close" },
+        { label: t("common.close"), value: "close" },
         {
-          label: "Replay",
+          label: t("events.copyPayload"),
+          value: "copy",
+          testid: "copy-event-payload",
+          onClick: () => {
+            copyText(payloadText, t("events.copiedPayload"));
+            return false;
+          },
+        },
+        {
+          label: t("events.replay"),
           value: "replay",
           variant: "primary",
+          testid: "replay-event",
           onClick: async () => {
             const queued = await api(`/api/events/${encodeURIComponent(event.id)}/replay`, "POST", {});
-            toast("Replay started");
-            setTimeout(() => {
-              location.hash = "#/runs/" + encodeURIComponent(queued.runId);
-            }, 250);
+            toast(t("events.replayed"));
+            const runId = queued?.runId ?? queued?.run_id;
+            if (runId) {
+              setTimeout(() => {
+                location.hash = "#/runs/" + encodeURIComponent(runId);
+              }, 180);
+            }
           },
         },
       ],
-      { wide: true }
+      { wide: true, testid: "event-detail-dialog" }
     );
+    void result;
   } catch (err) {
     toast(err.message, "err");
   }

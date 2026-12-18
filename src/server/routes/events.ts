@@ -4,24 +4,24 @@ import type { RouteRequest } from "../context.ts";
 import { sendJson, type Router } from "../router.ts";
 
 export function registerEventRoutes(router: Router<RouteRequest>): void {
-  router.get("/api/events", "/api/events", ({ res, url, env }) => {
+  router.get("/api/events", "/api/events", ({ res, url, ctx }) => {
     const workflow = url.searchParams.get("workflow") ?? undefined;
     const trigger = url.searchParams.get("trigger") ?? undefined;
     const limit = Number(url.searchParams.get("limit") ?? 50);
     const offset = Number(url.searchParams.get("offset") ?? 0);
     sendJson(res, 200, {
-      events: env.store.listEvents({
+      events: ctx.runtime.store.listEvents({
         workflow,
         trigger,
         limit: Number.isFinite(limit) ? limit : 50,
         offset: Number.isFinite(offset) ? offset : 0,
       }),
-      total: env.store.countEvents({ workflow, trigger }),
+      total: ctx.runtime.store.countEvents({ workflow, trigger }),
     });
   });
 
-  router.get("/api/events/{id}", /^\/api\/events\/([^/]+)$/, ({ res, env }, [id]) => {
-    const event = env.store.getEvent(id);
+  router.get("/api/events/{id}", /^\/api\/events\/([^/]+)$/, ({ res, ctx }, [id]) => {
+    const event = ctx.runtime.store.getEvent(id);
     if (!event) {
       sendJson(res, 404, { error: "event not found" });
       return;
@@ -29,13 +29,13 @@ export function registerEventRoutes(router: Router<RouteRequest>): void {
     sendJson(res, 200, event);
   });
 
-  router.post("/api/events/{id}/replay", /^\/api\/events\/([^/]+)\/replay$/, ({ res, env, ctx }, [id]) => {
-    const stored = env.store.getEvent(id);
+  router.post("/api/events/{id}/replay", /^\/api\/events\/([^/]+)\/replay$/, ({ res, ctx }, [id]) => {
+    const stored = ctx.runtime.store.getEvent(id);
     if (!stored) {
       sendJson(res, 404, { error: "event not found" });
       return;
     }
-    const workflow = ctx.findWorkflow(env, stored.workflow);
+    const workflow = ctx.findWorkflow(stored.workflow);
     if (!workflow) {
       sendJson(res, 404, { error: "workflow no longer exists" });
       return;
@@ -52,7 +52,7 @@ export function registerEventRoutes(router: Router<RouteRequest>): void {
       url: stored.url ?? undefined,
       name: stored.name ?? undefined,
     };
-    const queued = ctx.enqueueRun(res, env, workflow, event);
+    const queued = ctx.enqueueRun(res, workflow, event);
     if (!queued) return;
     queued.done.catch(() => undefined);
     sendJson(res, 202, { runId: queued.runId });

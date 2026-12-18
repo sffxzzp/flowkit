@@ -1,16 +1,18 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterAll, beforeAll, test } from "bun:test";
 import { drainDispatchedRuns } from "../src/runtime/dispatch.ts";
-import { loadEnvironmentWorkflows, openEnvironment, type RuntimeEnv } from "../src/runtime/environments.ts";
+import { loadRuntimeWorkflows, openRuntime, type Runtime } from "../src/runtime/runtime.ts";
 import { startScheduler } from "../src/runtime/scheduler.ts";
 import { startApp } from "../src/server/app.ts";
 
 const TOKEN = "improvements-admin-token-999";
 const sleep = (ms: number) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
+// Go steps need a toolchain; skip only when neither PATH nor FLOWKIT_GO provides one.
+const hasGo = spawnSync(process.env.FLOWKIT_GO ?? "go", ["version"], { encoding: "utf8" }).status === 0;
 
 let root = "";
 let dataDir = "";
@@ -18,7 +20,7 @@ let workflowsDir = "";
 let prevDataDir: string | undefined;
 let prevWorkflowsDir: string | undefined;
 let prevToken: string | undefined;
-let envs: Record<"development" | "production", RuntimeEnv>;
+let runtime: Runtime;
 let app: ReturnType<typeof startApp>;
 let base = "";
 
@@ -44,14 +46,14 @@ async function call(
 
 async function waitRun(
   id: string,
-  env = "development",
+  _ignoredEnv = "development",
   timeoutMs = 15_000,
   waitTerminal = false
 ): Promise<any> {
   const deadline = Date.now() + timeoutMs;
   let detail: any;
   while (Date.now() < deadline) {
-    detail = await call(`/api/runs/${encodeURIComponent(id)}?env=${env}`);
+    detail = await call(`/api/runs/${encodeURIComponent(id)}`);
     const status = detail.body?.run?.status;
     if (
       status &&
@@ -80,21 +82,17 @@ beforeAll(async () => {
   process.env.FLOWKIT_WORKFLOWS = workflowsDir;
   process.env.FLOWKIT_TOKEN = TOKEN;
 
-  envs = {
-    development: openEnvironment("development"),
-    production: openEnvironment("production"),
-  };
-  await loadEnvironmentWorkflows(envs.development);
-  await loadEnvironmentWorkflows(envs.production);
+  runtime = openRuntime();
+  await loadRuntimeWorkflows(runtime);
 
   app = startApp({
-    envs,
+    runtime,
     host: "127.0.0.1",
     port: 0,
     token: TOKEN,
     actor: "verifier",
-    reload: async (name) => {
-      await loadEnvironmentWorkflows(envs[name]);
+    reload: async () => {
+      await loadRuntimeWorkflows(runtime);
     },
   });
   for (let i = 0; i < 100 && app.port === 0; i += 1) await sleep(20);
@@ -105,8 +103,7 @@ beforeAll(async () => {
 afterAll(async () => {
   await app?.close();
   await drainDispatchedRuns();
-  envs?.development.store.close();
-  envs?.production.store.close();
+  runtime?.store.close();
   if (prevDataDir === undefined) delete process.env.FLOWKIT_DATA_DIR;
   else process.env.FLOWKIT_DATA_DIR = prevDataDir;
   if (prevWorkflowsDir === undefined) delete process.env.FLOWKIT_WORKFLOWS;
@@ -124,7 +121,7 @@ test("openapi includes /api/workflows/{name}/trigger", async () => {
 });
 
 test("auth hardening: webhook path isolation, HMAC session cookie, malformed cookie, POST-only logout", async () => {
-  const imp = await call("/api/workflows/import?env=development", {
+  const imp = await call("/api/workflows/import", {
     method: "POST",
     body: JSON.stringify({
       name: "sec-probe",
@@ -141,7 +138,7 @@ test("auth hardening: webhook path isolation, HMAC session cookie, malformed coo
   assert.equal(imp.status, 200);
 
   for (const badPath of ["/api/backup", "/api/secrets", "/ui/main.js", "/auth/login", "/metrics", "/hooks/../api/secrets", "/hooks//double"]) {
-    const res = await call("/api/workflows/sec-probe?env=development", {
+    const res = await call("/api/workflows/sec-probe", {
       method: "PATCH",
       body: JSON.stringify({ triggers: [{ type: "webhook", path: badPath }] }),
     });
@@ -149,7 +146,7 @@ test("auth hardening: webhook path isolation, HMAC session cookie, malformed coo
   }
 
   // Malformed percent encoding in Cookie must return 401 cleanly, not 500.
-  const malformed = await call("/api/workflows?env=development", {
+  const malformed = await call("/api/workflows", {
     auth: false,
     headers: { cookie: "flowkit_token=%E0%A4%A" },
   });
@@ -167,7 +164,7 @@ test("auth hardening: webhook path isolation, HMAC session cookie, malformed coo
   assert.ok(!setCookie.includes(TOKEN), "cookie must not contain raw admin token");
   const sessionCookie = setCookie.split(";")[0];
 
-  const authed = await call("/api/workflows?env=development", {
+  const authed = await call("/api/workflows", {
     auth: false,
     headers: { cookie: sessionCookie },
   });
@@ -191,12 +188,12 @@ test("auth hardening: webhook path isolation, HMAC session cookie, malformed coo
 });
 
 test("Node subprocess isolation: process.env secrets parity, FLOWKIT_* stripped, step-attributed logs, active cancel", async () => {
-  await call("/api/secrets?env=development", {
+  await call("/api/secrets", {
     method: "PUT",
     body: JSON.stringify({ name: "NODE_SECRET", value: "node-secret-abc123" }),
   });
 
-  await call("/api/workflows/import?env=development", {
+  await call("/api/workflows/import", {
     method: "POST",
     body: JSON.stringify({
       name: "node-iso",
@@ -226,7 +223,7 @@ test("Node subprocess isolation: process.env secrets parity, FLOWKIT_* stripped,
     }),
   });
 
-  const started = await call("/api/workflows/node-iso/run?env=development", { method: "POST", body: "{}" });
+  const started = await call("/api/workflows/node-iso/run", { method: "POST", body: "{}" });
   assert.equal(started.status, 202);
   const detail = await waitRun(started.body.runId);
   assert.equal(detail.run.status, "succeeded");
@@ -239,7 +236,7 @@ test("Node subprocess isolation: process.env secrets parity, FLOWKIT_* stripped,
   assert.ok(detail.logs.some((l: any) => l.step === "inspect" && l.message === "hello from node step"));
 
   // Active cancellation terminates a sleeping child process immediately.
-  await call("/api/workflows/import?env=development", {
+  await call("/api/workflows/import", {
     method: "POST",
     body: JSON.stringify({
       name: "node-sleep",
@@ -260,10 +257,10 @@ test("Node subprocess isolation: process.env secrets parity, FLOWKIT_* stripped,
   });
 
   const t0 = Date.now();
-  const sleeping = await call("/api/workflows/node-sleep/run?env=development", { method: "POST", body: "{}" });
+  const sleeping = await call("/api/workflows/node-sleep/run", { method: "POST", body: "{}" });
   assert.equal(sleeping.status, 202);
   await sleep(180);
-  const cancelled = await call(`/api/runs/${sleeping.body.runId}/cancel?env=development`, {
+  const cancelled = await call(`/api/runs/${sleeping.body.runId}/cancel`, {
     method: "POST",
     body: "{}",
   });
@@ -274,12 +271,12 @@ test("Node subprocess isolation: process.env secrets parity, FLOWKIT_* stripped,
 });
 
 test("Python pd.respond() and fd RPC store/secret work without FLOWKIT_DB", async () => {
-  await call("/api/secrets?env=development", {
+  await call("/api/secrets", {
     method: "PUT",
     body: JSON.stringify({ name: "PY_SECRET", value: "py-secret-xyz" }),
   });
 
-  await call("/api/workflows/import?env=development", {
+  await call("/api/workflows/import", {
     method: "POST",
     body: JSON.stringify({
       name: "py-hook",
@@ -312,7 +309,7 @@ def handler(pd):
     }),
   });
 
-  const res = await call("/hooks/development/py-hook", {
+  const res = await call("/hooks/py-hook", {
     method: "POST",
     auth: false,
     body: JSON.stringify({ ping: 1 }),
@@ -328,8 +325,8 @@ def handler(pd):
   });
 });
 
-test("Go plain steps succeed and pdshim steps cache compiled binaries", async () => {
-  await call("/api/workflows/import?env=development", {
+test.skipIf(!hasGo)("Go plain steps succeed and pdshim steps cache compiled binaries", async () => {
+  await call("/api/workflows/import", {
     method: "POST",
     body: JSON.stringify({
       name: "go-plain",
@@ -352,13 +349,13 @@ func main() {
     }),
   });
 
-  const plainRun = await call("/api/workflows/go-plain/run?env=development", { method: "POST", body: "{}" });
+  const plainRun = await call("/api/workflows/go-plain/run", { method: "POST", body: "{}" });
   assert.equal(plainRun.status, 202);
   const plainDetail = await waitRun(plainRun.body.runId, "development", 46_000);
   assert.equal(plainDetail.run.status, "succeeded");
   assert.ok(plainDetail.logs.some((l: any) => l.message.includes("plain go ok")));
 
-  await call("/api/workflows/import?env=development", {
+  await call("/api/workflows/import", {
     method: "POST",
     body: JSON.stringify({
       name: "go-cached",
@@ -381,7 +378,7 @@ func main() {
     }),
   });
 
-  const first = await call("/api/workflows/go-cached/run?env=development", { method: "POST", body: "{}" });
+  const first = await call("/api/workflows/go-cached/run", { method: "POST", body: "{}" });
   const d1 = await waitRun(first.body.runId, "development", 30_000);
   assert.equal(d1.run.status, "succeeded");
   assert.equal(d1.steps[0].data.cached, true);
@@ -391,7 +388,7 @@ func main() {
   const binsAfterFirst = readdirSync(binDir);
   assert.ok(binsAfterFirst.length >= 2);
 
-  const second = await call("/api/workflows/go-cached/run?env=development", { method: "POST", body: "{}" });
+  const second = await call("/api/workflows/go-cached/run", { method: "POST", body: "{}" });
   const d2 = await waitRun(second.body.runId, "development", 10_000);
   assert.equal(d2.run.status, "succeeded");
   assert.equal(d2.steps[0].data.cached, true);
@@ -399,7 +396,7 @@ func main() {
 }, 60_000);
 
 test("declarative delay steps suspend and resume even after scheduler.reload()", async () => {
-  await call("/api/workflows/import?env=development", {
+  await call("/api/workflows/import", {
     method: "POST",
     body: JSON.stringify({
       name: "decl-delay",
@@ -416,21 +413,19 @@ test("declarative delay steps suspend and resume even after scheduler.reload()",
   });
 
   const scheduler = startScheduler({
-    env: "development",
-    store: envs.development.store,
-    workflows: envs.development.workflows,
-    dispatchTriggers: false,
+    store: runtime.store,
+    workflows: runtime.workflows,
     log: () => undefined,
   });
   try {
-    const started = await call("/api/workflows/decl-delay/run?env=development", { method: "POST", body: "{}" });
+    const started = await call("/api/workflows/decl-delay/run", { method: "POST", body: "{}" });
     assert.equal(started.status, 202);
     await sleep(600);
-    const mid = await call(`/api/runs/${started.body.runId}?env=development`);
+    const mid = await call(`/api/runs/${started.body.runId}`);
     assert.equal(mid.body.run.status, "suspended");
 
     // Reloading the scheduler must NOT kill resumeTimer.
-    scheduler.reload(envs.development.workflows);
+    scheduler.reload(runtime.workflows);
 
     const finished = await waitRun(started.body.runId, "development", 15_000, true);
     assert.equal(finished.run.status, "succeeded");
@@ -440,9 +435,82 @@ test("declarative delay steps suspend and resume even after scheduler.reload()",
   }
 }, 20_000);
 
+test("dry-run step tests do not persist delay suspensions", async () => {
+  const imported = await call("/api/workflows/import", {
+    method: "POST",
+    body: JSON.stringify({
+      name: "dry-delay",
+      triggers: [{ type: "manual" }],
+      steps: [{ name: "pause", kind: "delay", delayMs: 60_000 }],
+    }),
+  });
+  assert.equal(imported.status, 200);
+  try {
+    const started = Date.now();
+    const tested = await call("/api/workflows/dry-delay/steps/pause/test", {
+      method: "POST",
+      body: JSON.stringify({ kind: "delay", delayMs: 60_000 }),
+    });
+    assert.equal(tested.status, 200);
+    assert.equal(tested.body.status, "succeeded");
+    assert.ok(Date.now() - started < 2000, "dry-run delay should not wait for the full duration");
+    assert.equal(runtime.store.getSuspension(tested.body.runId), undefined);
+    const suspensions = runtime.store.db
+      .query<{ count: number }, [string]>("SELECT COUNT(*) AS count FROM suspensions WHERE workflow = ?")
+      .get("dry-delay");
+    assert.equal(suspensions?.count, 0);
+  } finally {
+    await call("/api/workflows/dry-delay", { method: "DELETE" });
+  }
+});
+
+test("removed code-first workflows stay hidden despite leftover metadata rows", async () => {
+  const localRoot = mkdtempSync(join(tmpdir(), "flowkit-orphan-codefirst-"));
+  const localData = join(localRoot, "data");
+  const localWorkflows = join(localRoot, "workflows");
+  mkdirSync(localData, { recursive: true });
+  mkdirSync(localWorkflows, { recursive: true });
+  const prevData = process.env.FLOWKIT_DATA_DIR;
+  const prevWorkflows = process.env.FLOWKIT_WORKFLOWS;
+  process.env.FLOWKIT_DATA_DIR = localData;
+  process.env.FLOWKIT_WORKFLOWS = localWorkflows;
+  const localRuntime = openRuntime();
+  try {
+    const sdk = resolve(process.cwd(), "src/sdk/index.ts");
+    const file = join(localWorkflows, "codeonly.ts");
+    writeFileSync(
+      file,
+      `import { defineWorkflow } from ${JSON.stringify(sdk)};\n\n` +
+        `export default defineWorkflow({\n` +
+        `  name: "codeonly",\n` +
+        `  triggers: [{ type: "manual" }],\n` +
+        `  async run({ step }) { await step.run("one", () => ({ ok: true })); },\n` +
+        `});\n`,
+      "utf8"
+    );
+    await loadRuntimeWorkflows(localRuntime);
+    assert.ok(localRuntime.workflows.some((wf) => wf.name === "codeonly" && !wf.declarative));
+
+    // Toggling a code-first workflow creates a metadata row without workflow steps.
+    localRuntime.store.setWorkflowEnabled("codeonly", false);
+    assert.equal(localRuntime.store.getWorkflowMeta("codeonly")?.enabled, false);
+
+    unlinkSync(file);
+    await loadRuntimeWorkflows(localRuntime);
+    assert.equal(localRuntime.workflows.some((wf) => wf.name === "codeonly"), false);
+  } finally {
+    localRuntime.store.close();
+    if (prevData === undefined) delete process.env.FLOWKIT_DATA_DIR;
+    else process.env.FLOWKIT_DATA_DIR = prevData;
+    if (prevWorkflows === undefined) delete process.env.FLOWKIT_WORKFLOWS;
+    else process.env.FLOWKIT_WORKFLOWS = prevWorkflows;
+    rmSync(localRoot, { recursive: true, force: true });
+  }
+});
+
 test("queue maxQueue:0, webhook body idempotencyKey, text $.respond(), step reorder diff, condition steps.trigger", async () => {
   // 1. maxQueue: 0 accepts while idle, rejects when busy, accepts again when idle.
-  await call("/api/workflows/import?env=development", {
+  await call("/api/workflows/import", {
     method: "POST",
     body: JSON.stringify({
       name: "zero-queue",
@@ -452,17 +520,17 @@ test("queue maxQueue:0, webhook body idempotencyKey, text $.respond(), step reor
       steps: [{ name: "wait", language: "bash", code: "sleep 0.5" }],
     }),
   });
-  const r1 = await call("/api/workflows/zero-queue/run?env=development", { method: "POST", body: "{}" });
+  const r1 = await call("/api/workflows/zero-queue/run", { method: "POST", body: "{}" });
   assert.equal(r1.status, 202);
-  const r2 = await call("/api/workflows/zero-queue/run?env=development", { method: "POST", body: "{}" });
+  const r2 = await call("/api/workflows/zero-queue/run", { method: "POST", body: "{}" });
   assert.equal(r2.status, 429);
   await waitRun(r1.body.runId);
-  const r3 = await call("/api/workflows/zero-queue/run?env=development", { method: "POST", body: "{}" });
+  const r3 = await call("/api/workflows/zero-queue/run", { method: "POST", body: "{}" });
   assert.equal(r3.status, 202);
   await waitRun(r3.body.runId);
 
   // 2. Webhook body idempotencyKey + plain text $.respond + condition steps.trigger.
-  await call("/api/workflows/import?env=development", {
+  await call("/api/workflows/import", {
     method: "POST",
     body: JSON.stringify({
       name: "hook-text",
@@ -489,7 +557,7 @@ test("queue maxQueue:0, webhook body idempotencyKey, text $.respond(), step reor
     }),
   });
 
-  const skipRes = await call("/hooks/development/hook-text", {
+  const skipRes = await call("/hooks/hook-text", {
     method: "POST",
     auth: false,
     body: JSON.stringify({ allow: false }),
@@ -497,7 +565,7 @@ test("queue maxQueue:0, webhook body idempotencyKey, text $.respond(), step reor
   assert.equal(skipRes.status, 200);
   assert.equal(skipRes.raw, "pong:skip");
 
-  const allowRes = await call("/hooks/development/hook-text", {
+  const allowRes = await call("/hooks/hook-text", {
     method: "POST",
     auth: false,
     body: JSON.stringify({ allow: true }),
@@ -506,7 +574,7 @@ test("queue maxQueue:0, webhook body idempotencyKey, text $.respond(), step reor
   assert.equal(allowRes.raw, "pong:ran");
 
   // Body idempotencyKey on async webhook.
-  await call("/api/workflows/import?env=development", {
+  await call("/api/workflows/import", {
     method: "POST",
     body: JSON.stringify({
       name: "hook-idem",
@@ -514,12 +582,12 @@ test("queue maxQueue:0, webhook body idempotencyKey, text $.respond(), step reor
       steps: [{ name: "noop", language: "bash", code: "echo ok" }],
     }),
   });
-  const first = await call("/hooks/development/hook-idem", {
+  const first = await call("/hooks/hook-idem", {
     method: "POST",
     auth: false,
     body: JSON.stringify({ idempotencyKey: "body-key-1", x: 1 }),
   });
-  const second = await call("/hooks/development/hook-idem", {
+  const second = await call("/hooks/hook-idem", {
     method: "POST",
     auth: false,
     body: JSON.stringify({ idempotencyKey: "body-key-1", x: 2 }),
@@ -531,13 +599,13 @@ test("queue maxQueue:0, webhook body idempotencyKey, text $.respond(), step reor
   await waitRun(first.body.runId);
 
   // 3. Step reorder diff detection.
-  await call("/api/workflows/hook-text/deploy?env=development", { method: "POST", body: "{}" });
-  const moved = await call("/api/workflows/hook-text/steps/reply/move?env=development", {
+  await call("/api/workflows/hook-text/versions", { method: "POST", body: "{}" });
+  const moved = await call("/api/workflows/hook-text/steps/reply/move", {
     method: "POST",
     body: JSON.stringify({ toIndex: 0 }),
   });
   assert.equal(moved.status, 200);
-  const diff = await call("/api/workflows/hook-text/diff?env=development");
+  const diff = await call("/api/workflows/hook-text/diff");
   assert.equal(diff.status, 200);
   assert.equal(diff.body.changed, true);
   assert.equal(diff.body.reordered, true);
@@ -545,20 +613,20 @@ test("queue maxQueue:0, webhook body idempotencyKey, text $.respond(), step reor
 
 test("KV exact entry, streaming backup, error_event recursion guard, queued SSE stream, and CLI --env rejection", async () => {
   // Exact KV entry lookup.
-  await call("/api/kv?env=development", {
+  await call("/api/kv", {
     method: "PUT",
     body: JSON.stringify({ namespace: "ns", key: "exact", value: { a: 1 } }),
   });
-  await call("/api/kv?env=development", {
+  await call("/api/kv", {
     method: "PUT",
     body: JSON.stringify({ namespace: "ns", key: "exact_other", value: { a: 2 } }),
   });
-  const kvEntry = await call("/api/kv/entry?env=development&namespace=ns&key=exact");
+  const kvEntry = await call("/api/kv/entry?namespace=ns&key=exact");
   assert.equal(kvEntry.status, 200);
   assert.deepEqual(kvEntry.body.value, { a: 1 });
 
   // Streaming SQLite backup starts with SQLite magic header.
-  const backupRes = await fetch(`${base}/api/backup?env=development`, {
+  const backupRes = await fetch(`${base}/api/backup`, {
     headers: { authorization: `Bearer ${TOKEN}` },
   });
   assert.equal(backupRes.status, 200);
@@ -566,11 +634,11 @@ test("KV exact entry, streaming backup, error_event recursion guard, queued SSE 
   assert.equal(buf.subarray(0, 15).toString("utf8"), "SQLite format 3");
 
   // error_event recursion guard.
-  await call("/api/settings?env=development", {
+  await call("/api/settings", {
     method: "PUT",
     body: JSON.stringify({ error_event: "boom_err" }),
   });
-  await call("/api/workflows/import?env=development", {
+  await call("/api/workflows/import", {
     method: "POST",
     body: JSON.stringify({
       name: "err-loop",
@@ -578,15 +646,15 @@ test("KV exact entry, streaming backup, error_event recursion guard, queued SSE 
       steps: [{ name: "fail", language: "bash", code: "exit 1" }],
     }),
   });
-  const boom = await call("/api/workflows/err-loop/run?env=development", { method: "POST", body: "{}" });
+  const boom = await call("/api/workflows/err-loop/run", { method: "POST", body: "{}" });
   await waitRun(boom.body.runId);
   await sleep(300);
-  const errRuns = await call("/api/runs?env=development&workflow=err-loop");
+  const errRuns = await call("/api/runs?workflow=err-loop");
   // Initial manual run + 1 error_event run = 2 total (never infinite loop).
   assert.equal(errRuns.body.total, 2);
 
   // Queued SSE stream stays open through queued -> running -> succeeded.
-  await call("/api/workflows/import?env=development", {
+  await call("/api/workflows/import", {
     method: "POST",
     body: JSON.stringify({
       name: "sse-queue",
@@ -595,23 +663,23 @@ test("KV exact entry, streaming backup, error_event recursion guard, queued SSE 
       steps: [{ name: "say", language: "bash", code: "sleep 0.2; echo stream-ok" }],
     }),
   });
-  const q1 = await call("/api/workflows/sse-queue/run?env=development", { method: "POST", body: "{}" });
-  const q2 = await call("/api/workflows/sse-queue/run?env=development", { method: "POST", body: "{}" });
+  const q1 = await call("/api/workflows/sse-queue/run", { method: "POST", body: "{}" });
+  const q2 = await call("/api/workflows/sse-queue/run", { method: "POST", body: "{}" });
   assert.equal(q1.status, 202);
   assert.equal(q2.status, 202);
-  const streamText = await fetch(`${base}/api/runs/${q2.body.runId}/stream?env=development&after=0`, {
+  const streamText = await fetch(`${base}/api/runs/${q2.body.runId}/stream?after=0`, {
     headers: { authorization: `Bearer ${TOKEN}` },
   }).then((r) => r.text());
   assert.match(streamText, /event: log/);
   assert.match(streamText, /stream-ok/);
   assert.match(streamText, /event: end/);
 
-  // CLI rejects invalid --env flag cleanly.
+  // CLI rejects the removed --env flag cleanly.
   const badCli = spawnSync(process.execPath, ["src/cli.ts", "logs", "--env", "bogus"], {
     cwd: process.cwd(),
     env: { ...process.env, FLOWKIT_DATA_DIR: dataDir, FLOWKIT_WORKFLOWS: workflowsDir },
     encoding: "utf8",
   });
   assert.equal(badCli.status, 1);
-  assert.match(badCli.stderr, /invalid --env/i);
+  assert.match(badCli.stderr, /--env flag was removed/i);
 });

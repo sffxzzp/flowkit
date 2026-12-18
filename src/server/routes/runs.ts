@@ -1,33 +1,33 @@
 import type { Event } from "../../sdk/types.ts";
 import { runBus } from "../../runtime/bus.ts";
 import { requestCancel } from "../../runtime/cancel.ts";
-import { newEventId } from "../../runtime/dispatch.ts";
+import { dispatch, newEventId } from "../../runtime/dispatch.ts";
 import type { RouteRequest } from "../context.ts";
 import { parseMaybe, sendJson, type Router } from "../router.ts";
 
 const TERMINAL_STATUSES = new Set(["succeeded", "failed", "exited", "timed_out", "cancelled"]);
 
 export function registerRunRoutes(router: Router<RouteRequest>): void {
-  router.get("/api/runs", "/api/runs", ({ res, url, env }) => {
+  router.get("/api/runs", "/api/runs", ({ res, url, ctx }) => {
     const workflow = url.searchParams.get("workflow") ?? undefined;
     const status = url.searchParams.get("status") ?? undefined;
     const query = url.searchParams.get("q") ?? undefined;
     const limit = Number(url.searchParams.get("limit") ?? 50);
     const offset = Number(url.searchParams.get("offset") ?? 0);
     sendJson(res, 200, {
-      runs: env.store.searchRuns({
+      runs: ctx.runtime.store.searchRuns({
         workflow,
         status,
         query,
         limit: Number.isFinite(limit) ? limit : 50,
         offset: Number.isFinite(offset) ? offset : 0,
       }),
-      total: env.store.countRuns({ workflow, status, query }),
+      total: ctx.runtime.store.countRuns({ workflow, status, query }),
     });
   });
 
-  router.get("/api/runs/{id}/stream", /^\/api\/runs\/([^/]+)\/stream$/, ({ req, res, url, env, ctx }, [id]) => {
-    const detail = env.store.getRun(id);
+  router.get("/api/runs/{id}/stream", /^\/api\/runs\/([^/]+)\/stream$/, ({ req, res, url, ctx }, [id]) => {
+    const detail = ctx.runtime.store.getRun(id);
     if (!detail) {
       sendJson(res, 404, { error: "run not found" });
       return;
@@ -60,7 +60,7 @@ export function registerRunRoutes(router: Router<RouteRequest>): void {
     };
 
     const flushBacklog = (): void => {
-      for (const entry of env.store.logsAfter(id, lastLog)) {
+      for (const entry of ctx.runtime.store.logsAfter(id, lastLog)) {
         if (entry.id && entry.id > lastLog) {
           lastLog = entry.id;
           res.write(`event: log\ndata: ${JSON.stringify(entry)}\n\n`);
@@ -68,7 +68,7 @@ export function registerRunRoutes(router: Router<RouteRequest>): void {
       }
     };
 
-    const unsubscribe = runBus.subscribe(env.name, id, (ev) => {
+    const unsubscribe = runBus.subscribe(id, (ev) => {
       if (closed) return;
       if (ev.type === "log") {
         if (ev.log.id && ev.log.id <= lastLog) return;
@@ -89,14 +89,14 @@ export function registerRunRoutes(router: Router<RouteRequest>): void {
     res.on("close", cleanup);
 
     flushBacklog();
-    const status = env.store.getRunStatus(id);
+    const status = ctx.runtime.store.getRunStatus(id);
     if (status && TERMINAL_STATUSES.has(status)) {
       writeEnd(status);
     }
   });
 
-  router.get("/api/runs/{id}", /^\/api\/runs\/([^/]+)$/, ({ res, env }, [id]) => {
-    const detail = env.store.getRun(id);
+  router.get("/api/runs/{id}", /^\/api\/runs\/([^/]+)$/, ({ res, ctx }, [id]) => {
+    const detail = ctx.runtime.store.getRun(id);
     if (!detail) {
       sendJson(res, 404, { error: "run not found" });
       return;
@@ -108,35 +108,35 @@ export function registerRunRoutes(router: Router<RouteRequest>): void {
     });
   });
 
-  router.post("/api/runs/{id}/cancel", /^\/api\/runs\/([^/]+)\/cancel$/, ({ res, env }, [id]) => {
-    const status = env.store.getRunStatus(id);
+  router.post("/api/runs/{id}/cancel", /^\/api\/runs\/([^/]+)\/cancel$/, ({ res, ctx }, [id]) => {
+    const status = ctx.runtime.store.getRunStatus(id);
     if (!status) {
       sendJson(res, 404, { error: "run not found" });
       return;
     }
     if (status === "queued") {
       requestCancel(id);
-      env.store.finishRun({
+      ctx.runtime.store.finishRun({
         id,
         status: "cancelled",
         finishedAt: new Date().toISOString(),
         durationMs: 0,
         error: null,
       });
-      runBus.emitStatus(env.name, id, "cancelled");
+      runBus.emitStatus(id, "cancelled");
       sendJson(res, 200, { ok: true, status: "cancelled" });
       return;
     }
     if (status === "suspended") {
-      env.store.deleteSuspension(id);
-      env.store.finishRun({
+      ctx.runtime.store.deleteSuspension(id);
+      ctx.runtime.store.finishRun({
         id,
         status: "cancelled",
         finishedAt: new Date().toISOString(),
         durationMs: 0,
         error: null,
       });
-      runBus.emitStatus(env.name, id, "cancelled");
+      runBus.emitStatus(id, "cancelled");
       sendJson(res, 200, { ok: true, status: "cancelled" });
       return;
     }
@@ -148,8 +148,57 @@ export function registerRunRoutes(router: Router<RouteRequest>): void {
     sendJson(res, 200, { ok: true, status: "cancelling" });
   });
 
-  router.post("/api/runs/{id}/replay", /^\/api\/runs\/([^/]+)\/replay$/, ({ res, env, ctx }, [id]) => {
-    const detail = env.store.getRun(id);
+  router.post("/api/runs/{id}/resume", /^\/api\/runs\/([^/]+)\/resume$/, ({ res, ctx }, [id]) => {
+    const detail = ctx.runtime.store.getRun(id);
+    if (!detail) {
+      sendJson(res, 404, { error: "run not found" });
+      return;
+    }
+    if (detail.run.status !== "suspended") {
+      sendJson(res, 409, { error: `run is not suspended (status: ${detail.run.status})` });
+      return;
+    }
+    const suspension = ctx.runtime.store.getSuspension(id);
+    if (!suspension) {
+      sendJson(res, 409, { error: "suspended run has no delay checkpoint" });
+      return;
+    }
+    const workflow = ctx.findWorkflow(suspension.workflow);
+    if (!workflow) {
+      sendJson(res, 404, { error: `workflow "${suspension.workflow}" no longer exists` });
+      return;
+    }
+    let event: Event;
+    try {
+      event = JSON.parse(detail.run.event ?? "null") as Event;
+    } catch {
+      sendJson(res, 400, { error: "stored event is not valid JSON" });
+      return;
+    }
+    if (!event) {
+      sendJson(res, 400, { error: "run has no event" });
+      return;
+    }
+    // Release the delay immediately. Marking the run running before dispatch
+    // keeps the scheduler's 2s resume loop from picking the same run twice.
+    ctx.runtime.store.setSuspension({ ...suspension, resumeAt: new Date().toISOString() });
+    ctx.runtime.store.markRunRunning(id);
+    const queued = dispatch(ctx.runtime.store, workflow, event, {
+      runId: id,
+      resume: true,
+      emit: ctx.emitter,
+    });
+    if (!queued) {
+      ctx.runtime.store.markRunSuspended(id);
+      sendJson(res, 503, { error: "queue is full" });
+      return;
+    }
+    queued.done.catch(() => undefined);
+    sendJson(res, 202, { ok: true, runId: id, status: "running" });
+  });
+
+  router.post("/api/runs/{id}/replay", /^\/api\/runs\/([^/]+)\/replay$/, ({ res, ctx }, [id]) => {
+    const detail = ctx.runtime.store.getRun(id);
     if (!detail) {
       sendJson(res, 404, { error: "run not found" });
       return;
@@ -165,13 +214,13 @@ export function registerRunRoutes(router: Router<RouteRequest>): void {
       sendJson(res, 400, { error: "run has no event" });
       return;
     }
-    const workflow = ctx.findWorkflow(env, detail.run.workflow);
+    const workflow = ctx.findWorkflow(detail.run.workflow);
     if (!workflow) {
       sendJson(res, 404, { error: "workflow no longer exists" });
       return;
     }
     const replay: Event = { ...event, id: newEventId("evt_replay"), at: new Date().toISOString() };
-    const queued = ctx.enqueueRun(res, env, workflow, replay);
+    const queued = ctx.enqueueRun(res, workflow, replay);
     if (!queued) return;
     queued.done.catch(() => undefined);
     sendJson(res, 202, { runId: queued.runId });

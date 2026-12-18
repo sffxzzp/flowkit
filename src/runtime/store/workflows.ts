@@ -19,6 +19,7 @@ interface WorkflowRow {
   concurrency: number | null;
   max_queue: number | null;
   sync_response: number | null;
+  enabled: number;
   deployed_version: number | null;
   source: string | null;
   created_at: string;
@@ -30,12 +31,14 @@ function metaFromRow(row: WorkflowRow): WorkflowMeta {
   return {
     workflow: row.workflow,
     description: row.description,
-    triggers: parsed && parsed.length > 0 ? parsed : [{ type: "manual" }],
+    // Empty triggers means "no override" for code-first workflows.
+    triggers: parsed ?? [],
     timeoutMs: row.timeout_ms,
     concurrency: row.concurrency,
     maxQueue: row.max_queue,
     syncResponse: row.sync_response === null ? null : Boolean(row.sync_response),
-    deployedVersion: row.deployed_version,
+    enabled: row.enabled === null || row.enabled === undefined ? true : Boolean(row.enabled),
+    activeVersion: row.deployed_version,
     source: row.source,
     updatedAt: row.updated_at,
   };
@@ -88,27 +91,24 @@ export class WorkflowRepo {
     concurrency?: number | null;
     maxQueue?: number | null;
     syncResponse?: boolean | null;
-    deployedVersion?: number | null;
+    enabled?: boolean;
+    activeVersion?: number | null;
     source?: string | null;
   }): void {
     const current = this.getWorkflowMeta(input.workflow);
     const now = nowIso();
     const syncResponse =
       input.syncResponse === undefined ? current?.syncResponse ?? null : input.syncResponse;
-    const triggers =
-      input.triggers === undefined
-        ? current?.triggers && current.triggers.length > 0
-          ? current.triggers
-          : [{ type: "manual" } satisfies Trigger]
-        : input.triggers.length > 0
-          ? input.triggers
-          : [{ type: "manual" } satisfies Trigger];
+    const triggers = input.triggers === undefined ? current?.triggers ?? [] : input.triggers;
+    const enabled = input.enabled === undefined ? current?.enabled ?? true : input.enabled;
+    const activeVersion =
+      input.activeVersion === undefined ? current?.activeVersion ?? null : input.activeVersion;
 
     this.db
       .query(
         `INSERT INTO workflows
-         (workflow, description, triggers, timeout_ms, concurrency, max_queue, sync_response, deployed_version, source, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         (workflow, description, triggers, timeout_ms, concurrency, max_queue, sync_response, enabled, deployed_version, source, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(workflow) DO UPDATE SET
            description = excluded.description,
            triggers = excluded.triggers,
@@ -116,6 +116,7 @@ export class WorkflowRepo {
            concurrency = excluded.concurrency,
            max_queue = excluded.max_queue,
            sync_response = excluded.sync_response,
+           enabled = excluded.enabled,
            deployed_version = excluded.deployed_version,
            source = excluded.source,
            updated_at = excluded.updated_at`
@@ -128,19 +129,35 @@ export class WorkflowRepo {
         input.concurrency === undefined ? current?.concurrency ?? null : input.concurrency,
         input.maxQueue === undefined ? current?.maxQueue ?? null : input.maxQueue,
         syncResponse === null ? null : Number(syncResponse),
-        input.deployedVersion === undefined
-          ? current?.deployedVersion ?? null
-          : input.deployedVersion,
+        enabled ? 1 : 0,
+        activeVersion,
         input.source === undefined ? current?.source ?? null : input.source,
         now,
         now
       );
   }
 
-  setDeployedVersion(workflow: string, version: number | null): void {
+  setWorkflowEnabled(workflow: string, enabled: boolean): void {
+    const existing = this.getWorkflowMeta(workflow);
+    const now = nowIso();
+    if (!existing) {
+      this.db
+        .query(
+          `INSERT INTO workflows (workflow, description, triggers, enabled, deployed_version, source, created_at, updated_at)
+           VALUES (?, NULL, '[]', ?, NULL, NULL, ?, ?)`
+        )
+        .run(workflow, enabled ? 1 : 0, now, now);
+      return;
+    }
+    this.db
+      .query("UPDATE workflows SET enabled = ?, updated_at = ? WHERE workflow = ?")
+      .run(enabled ? 1 : 0, now, workflow);
+  }
+
+  setActiveVersion(workflow: string, version: number | null): void {
     const existing = this.getWorkflowMeta(workflow);
     if (!existing) {
-      this.upsertWorkflowMeta({ workflow, deployedVersion: version });
+      this.upsertWorkflowMeta({ workflow, activeVersion: version });
       return;
     }
     this.db
@@ -437,7 +454,12 @@ export class WorkflowRepo {
 
   /* --------------------------------------------------------------- versions */
 
-  createVersion(workflow: string, steps: StoredStep[], meta: WorkflowMeta): number {
+  createVersion(
+    workflow: string,
+    steps: StoredStep[],
+    meta: WorkflowMeta,
+    createdAt: string = nowIso()
+  ): number {
     return this.store.transaction(() => {
       const row = this.db
         .query<{ next: number }, [string]>(
@@ -449,26 +471,37 @@ export class WorkflowRepo {
         .query(
           "INSERT INTO workflow_versions (workflow, version, steps, meta, created_at) VALUES (?, ?, ?, ?, ?)"
         )
-        .run(workflow, version, toJson(steps), toJson(meta), nowIso());
+        .run(workflow, version, toJson(steps), toJson(meta), createdAt);
       return version;
     });
   }
 
-  publishSnapshot(
+  saveSnapshot(
     workflow: string,
     steps: StoredStep[],
-    meta: Omit<WorkflowMeta, "updatedAt" | "deployedVersion">,
-    audit: { note: string | null; actor: string | null; deployedAt: string }
+    meta: Omit<WorkflowMeta, "updatedAt" | "activeVersion">,
+    audit: {
+      note: string | null;
+      actor: string | null;
+      createdAt?: string;
+    }
   ): number {
+    const createdAt = audit.createdAt ?? nowIso();
     return this.store.transaction(() => {
-      const version = this.createVersion(workflow, steps, {
-        ...meta,
-        ...audit,
-        updatedAt: audit.deployedAt,
-        deployedVersion: null,
-      });
-      this.replaceWorkflowSteps(workflow, steps);
-      this.upsertWorkflowMeta({ ...meta, deployedVersion: version });
+      const version = this.createVersion(
+        workflow,
+        steps,
+        {
+          ...meta,
+          note: audit.note,
+          actor: audit.actor,
+          createdAt,
+          updatedAt: createdAt,
+          activeVersion: null,
+        },
+        createdAt
+      );
+      this.upsertWorkflowMeta({ ...meta, activeVersion: version });
       return version;
     });
   }
@@ -477,15 +510,29 @@ export class WorkflowRepo {
     return this.store.transaction(() => {
       const snapshot = this.getVersion(workflow, version);
       if (!snapshot) return false;
-      const { updatedAt: _updatedAt, ...meta } = snapshot.meta;
+      const current = this.getWorkflowMeta(workflow);
+      // Rollback must not accidentally start a paused workflow, nor pause an active one.
+      const enabled = current ? current.enabled : snapshot.meta.enabled;
+      const meta = snapshot.meta;
       this.replaceWorkflowSteps(workflow, snapshot.steps);
-      this.upsertWorkflowMeta({ ...meta, deployedVersion: version });
+      this.upsertWorkflowMeta({
+        workflow,
+        description: meta.description,
+        triggers: meta.triggers,
+        timeoutMs: meta.timeoutMs,
+        concurrency: meta.concurrency,
+        maxQueue: meta.maxQueue,
+        syncResponse: meta.syncResponse,
+        enabled,
+        activeVersion: version,
+        source: meta.source ?? null,
+      });
       return true;
     });
   }
 
   listVersions(workflow: string): WorkflowVersionSummary[] {
-    const deployed = this.getWorkflowMeta(workflow)?.deployedVersion ?? null;
+    const active = this.getWorkflowMeta(workflow)?.activeVersion ?? null;
     const rows = this.db
       .query<{ version: number; steps: string; meta: string; created_at: string }, [string]>(
         "SELECT version, steps, meta, created_at FROM workflow_versions WHERE workflow = ? ORDER BY version DESC"
@@ -499,7 +546,7 @@ export class WorkflowRepo {
         createdAt: row.created_at,
         stepCount: steps.length,
         description: meta?.description ?? null,
-        deployed: row.version === deployed,
+        active: row.version === active,
         note: meta?.note ?? null,
         actor: meta?.actor ?? null,
       };
@@ -513,21 +560,28 @@ export class WorkflowRepo {
       )
       .get(workflow, version);
     if (!row) return undefined;
+    const raw = fromJson<Partial<WorkflowMeta>>(row.meta);
+    const meta: WorkflowMeta = {
+      workflow: raw?.workflow ?? row.workflow,
+      description: raw?.description ?? null,
+      triggers: raw?.triggers ?? [],
+      timeoutMs: raw?.timeoutMs ?? null,
+      concurrency: raw?.concurrency ?? null,
+      maxQueue: raw?.maxQueue ?? null,
+      syncResponse: raw?.syncResponse ?? null,
+      enabled: raw?.enabled ?? true,
+      activeVersion: raw?.activeVersion ?? null,
+      source: raw?.source ?? null,
+      updatedAt: raw?.updatedAt ?? row.created_at,
+      note: raw?.note ?? null,
+      actor: raw?.actor ?? null,
+      createdAt: raw?.createdAt ?? row.created_at,
+    };
     return {
       workflow: row.workflow,
       version: row.version,
       steps: fromJson<StoredStep[]>(row.steps) ?? [],
-      meta: fromJson<WorkflowMeta>(row.meta) ?? {
-        workflow: row.workflow,
-        description: null,
-        triggers: [],
-        timeoutMs: null,
-        concurrency: null,
-        maxQueue: null,
-        syncResponse: null,
-        deployedVersion: null,
-        updatedAt: row.created_at,
-      },
+      meta,
       createdAt: row.created_at,
     };
   }

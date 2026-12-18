@@ -1,30 +1,49 @@
-import { api, loadEnvironments, state } from "../lib/api.js";
+import { api, state } from "../lib/api.js";
 import {
   confirmDialog,
-  envBadge,
+  copyText,
+  debounce,
   fmtDuration,
   fmtTime,
   h,
   shortId,
   statusBadge,
+  statusLabel,
+  t,
   toast,
   topbar,
   topbarTitle,
   view,
 } from "../lib/dom.js";
 
+const STATUS_FILTERS = [
+  "all",
+  "succeeded",
+  "failed",
+  "running",
+  "queued",
+  "suspended",
+  "timed_out",
+  "cancelled",
+  "exited",
+];
+
 export function clearRunLive() {
   if (state.runSource) {
-    state.runSource.close();
+    try {
+      state.runSource.close();
+    } catch {
+      /* ignore */
+    }
     state.runSource = null;
+  }
+  if (state.runAutoTimer) {
+    clearInterval(state.runAutoTimer);
+    state.runAutoTimer = null;
   }
 }
 
-export async function renderRuns() {
-  if (state.workflows.length === 0) state.workflows = await api("/api/workflows");
-  await loadEnvironments();
-  const actions = topbarTitle("Runs", `Workspace · ${state.env}`);
-  actions.innerHTML = `<button class="btn" id="runs-refresh">Refresh</button>`;
+function buildRunsQuery() {
   const params = new URLSearchParams({
     limit: "50",
     offset: String(state.runs.offset),
@@ -32,160 +51,332 @@ export async function renderRuns() {
   if (state.runs.workflow) params.set("workflow", state.runs.workflow);
   if (state.runs.status) params.set("status", state.runs.status);
   if (state.runs.q) params.set("q", state.runs.q);
-  const data = await api(`/api/runs?${params.toString()}`);
-  const rows = data.runs
+  return params;
+}
+
+function runRowsHtml(runs) {
+  if (!runs.length) {
+    return `<tr><td colspan="6" class="empty">${h(state.runs.q || state.runs.status || state.runs.workflow ? t("runs.noMatch") : t("runs.empty"))}</td></tr>`;
+  }
+  return runs
     .map(
-      (run) => `<tr class="clickable" data-run="${h(run.id)}">
-      <td data-label="Run"><span class="cell-main mono">${h(shortId(run.id))}</span><div class="cell-sub">${h(run.trigger)}</div></td>
-      <td data-label="Workflow">${h(run.workflow)}</td>
-      <td data-label="Status">${statusBadge(run.status)}</td>
-      <td data-label="Started">${h(fmtTime(run.started_at))}</td>
-      <td data-label="Duration">${h(fmtDuration(run.duration_ms))}</td>
-      <td data-label="Error">${h(run.error || "")}</td>
+      (run) => `<tr class="clickable" data-run="${h(run.id)}" data-testid="run-row" data-status="${h(run.status)}">
+      <td data-label="${h(t("runs.colRun"))}"><span class="cell-main mono">${h(shortId(run.id))}</span><div class="cell-sub">${h(run.trigger)}</div></td>
+      <td data-label="${h(t("runs.colWorkflow"))}"><a class="workflow-link" href="#/workflows/${encodeURIComponent(run.workflow)}" data-run-workflow="${h(run.workflow)}">${h(run.workflow)}</a></td>
+      <td data-label="${h(t("runs.colStatus"))}">${statusBadge(run.status)}</td>
+      <td data-label="${h(t("runs.colStarted"))}">${h(fmtTime(run.started_at))}</td>
+      <td data-label="${h(t("runs.colDuration"))}">${h(fmtDuration(run.duration_ms))}</td>
+      <td data-label="${h(t("runs.colError"))}"><span class="muted-sm">${h(run.error || "")}</span></td>
     </tr>`
     )
     .join("");
-  const rangeLabel = data.total
-    ? `${state.runs.offset + 1}–${state.runs.offset + data.runs.length} of ${data.total}`
+}
+
+function hasActiveRun(runs) {
+  return runs.some((run) => run.status === "running" || run.status === "queued");
+}
+
+function paintRange(data) {
+  const rangeEl = document.getElementById("runs-range");
+  if (!rangeEl) return;
+  rangeEl.textContent = data.total
+    ? t("runs.range", {
+        from: state.runs.offset + 1,
+        to: state.runs.offset + data.runs.length,
+        total: data.total,
+      })
     : "0";
-  view.innerHTML = `
-    <div class="section">
-      <div class="card">
-        <div class="card-head">
-          <select id="runs-workflow"><option value="">All workflows</option>${state.workflows
-            .map((wf) => `<option value="${h(wf.name)}"${state.runs.workflow === wf.name ? " selected" : ""}>${h(wf.name)}</option>`)
-            .join("")}</select>
-          <select id="runs-status"><option value="">All statuses</option>${["succeeded", "failed", "queued", "running", "exited", "timed_out", "cancelled", "suspended"]
-            .map((s) => `<option value="${s}"${state.runs.status === s ? " selected" : ""}>${s}</option>`)
-            .join("")}</select>
-          <input class="search" id="runs-q" type="search" placeholder="Search id / error" value="${h(state.runs.q)}">
-          <span class="spacer"></span>
-          <span class="meta-line">${data.total} runs</span>
-        </div>
-        <div class="table-wrap">
-          <table class="rtable">
-            <thead><tr><th>Run</th><th>Workflow</th><th>Status</th><th>Started</th><th>Duration</th><th>Error</th></tr></thead>
-            <tbody>${rows || `<tr><td colspan="6" class="empty">No runs yet.</td></tr>`}</tbody>
-          </table>
-        </div>
-        <div class="pager">
-          <button class="btn sm" id="runs-prev" ${state.runs.offset === 0 ? "disabled" : ""}>← Newer</button>
-          <button class="btn sm" id="runs-next" ${state.runs.offset + data.runs.length >= data.total ? "disabled" : ""}>Older →</button>
-          <span class="spacer"></span>
-          <span class="meta-line">${rangeLabel}</span>
-        </div>
-      </div>
-    </div>`;
-  const rerender = () => {
-    state.runs.workflow = document.getElementById("runs-workflow").value;
-    state.runs.status = document.getElementById("runs-status").value;
-    state.runs.q = document.getElementById("runs-q").value.trim();
-    state.runs.offset = 0;
-    renderRuns();
-  };
-  document.getElementById("runs-workflow").addEventListener("change", rerender);
-  document.getElementById("runs-status").addEventListener("change", rerender);
-  document.getElementById("runs-q").addEventListener("change", rerender);
-  document.getElementById("runs-refresh").addEventListener("click", () => renderRuns());
-  document.getElementById("runs-prev").addEventListener("click", () => {
-    state.runs.offset = Math.max(0, state.runs.offset - 50);
-    renderRuns();
-  });
-  document.getElementById("runs-next").addEventListener("click", () => {
-    state.runs.offset += 50;
-    renderRuns();
-  });
-  view.querySelectorAll("[data-run]").forEach((row) => {
-    row.addEventListener("click", () => {
+  const totalEl = document.getElementById("runs-total");
+  if (totalEl) totalEl.textContent = t("runs.totalRuns", { count: data.total ?? 0 });
+  const prev = document.getElementById("runs-prev");
+  const next = document.getElementById("runs-next");
+  if (prev) prev.disabled = state.runs.offset === 0;
+  if (next) next.disabled = state.runs.offset + data.runs.length >= data.total;
+}
+
+function bindRunRows() {
+  const tbody = document.getElementById("runs-body");
+  if (!tbody) return;
+  tbody.querySelectorAll("[data-run]").forEach((row) => {
+    row.addEventListener("click", (event) => {
+      if (event.target.closest("a")) return;
       location.hash = "#/runs/" + encodeURIComponent(row.dataset.run);
     });
   });
 }
 
+export async function renderRuns() {
+  clearRunLive();
+  const [workflows, data] = await Promise.all([api("/api/workflows"), api(`/api/runs?${buildRunsQuery().toString()}`)]);
+  state.workflows = Array.isArray(workflows) ? workflows : [];
+  state.runs.total = data.total ?? 0;
+  const focusSearch = Boolean(state.focusSearch);
+  state.focusSearch = false;
+
+  const actions = topbarTitle(
+    t("runs.title"),
+    `<a href="#/">${h(t("runs.crumb"))}</a><span class="sep">/</span><span>${h(t("runs.title"))}</span>`
+  );
+  actions.innerHTML = `<button type="button" class="btn" id="runs-refresh" data-testid="runs-refresh">${h(t("runs.refresh"))}</button>`;
+
+  const statuses = STATUS_FILTERS.filter(
+    (status) =>
+      status === "all" ||
+      status === state.runs.status ||
+      (data.runs || []).some((run) => run.status === status)
+  );
+  if (state.runs.status && !statuses.includes(state.runs.status)) statuses.push(state.runs.status);
+  const extraStatuses = ["succeeded", "failed", "running", "queued", "suspended", "timed_out", "cancelled"];
+  for (const status of extraStatuses) {
+    if (!statuses.includes(status)) statuses.push(status);
+  }
+
+  view.innerHTML = `
+    <div class="section">
+      <div class="card">
+        <div class="card-head">
+          <select id="runs-workflow" data-testid="runs-workflow-filter" aria-label="${h(t("runs.workflowFilter"))}">
+            <option value="">${h(t("runs.allWorkflows"))}</option>
+            ${state.workflows
+              .map(
+                (wf) =>
+                  `<option value="${h(wf.name)}"${state.runs.workflow === wf.name ? " selected" : ""}>${h(wf.name)}</option>`
+              )
+              .join("")}
+          </select>
+          <input class="search" id="runs-q" data-testid="runs-search" type="search" placeholder="${h(t("runs.searchPlaceholder"))}" value="${h(state.runs.q)}" autocomplete="off">
+          <span class="spacer"></span>
+          <span class="meta-line" id="runs-total">${h(t("runs.totalRuns", { count: data.total ?? 0 }))}</span>
+        </div>
+        <div class="card-head" style="border-top:0;padding-top:10px">
+          <div class="filter-bar" role="group" aria-label="${h(t("runs.colStatus"))}">
+            ${statuses
+              .map(
+                (status) => `<button type="button" class="filter-pill${(state.runs.status || "all") === status ? " active" : ""}" data-status-filter="${status}" data-testid="runs-filter-${status}" aria-pressed="${(state.runs.status || "all") === status}">${h(status === "all" ? t("common.all") : statusLabel(status))}</button>`
+              )
+              .join("")}
+          </div>
+        </div>
+        <div class="table-wrap">
+          <table class="rtable">
+            <thead><tr>
+              <th>${h(t("runs.colRun"))}</th>
+              <th>${h(t("runs.colWorkflow"))}</th>
+              <th>${h(t("runs.colStatus"))}</th>
+              <th>${h(t("runs.colStarted"))}</th>
+              <th>${h(t("runs.colDuration"))}</th>
+              <th>${h(t("runs.colError"))}</th>
+            </tr></thead>
+            <tbody id="runs-body">${runRowsHtml(data.runs || [])}</tbody>
+          </table>
+        </div>
+        <div class="pager">
+          <button type="button" class="btn sm" id="runs-prev" data-testid="runs-prev" ${state.runs.offset === 0 ? "disabled" : ""}>← ${h(t("runs.newer"))}</button>
+          <button type="button" class="btn sm" id="runs-next" data-testid="runs-next" ${state.runs.offset + (data.runs || []).length >= data.total ? "disabled" : ""}>${h(t("runs.older"))} →</button>
+          <span class="spacer"></span>
+          <span class="meta-line" id="runs-range"></span>
+        </div>
+      </div>
+    </div>`;
+
+  paintRange(data);
+  bindRunRows();
+
+  const reload = (options = {}) => {
+    if (options.focusSearch) state.focusSearch = true;
+    return renderRuns();
+  };
+  const debouncedSearch = debounce(() => {
+    state.runs.offset = 0;
+    state.focusSearch = true;
+    void renderRuns();
+  }, 250);
+
+  document.getElementById("runs-workflow")?.addEventListener("change", (event) => {
+    state.runs.workflow = event.target.value;
+    state.runs.offset = 0;
+    void renderRuns();
+  });
+  const searchInput = document.getElementById("runs-q");
+  searchInput?.addEventListener("input", () => {
+    state.runs.q = searchInput.value.trim();
+    debouncedSearch();
+  });
+  document.querySelectorAll("[data-status-filter]").forEach((button) => {
+    button.addEventListener("click", () => {
+      state.runs.status = button.dataset.statusFilter === "all" ? "" : button.dataset.statusFilter;
+      state.runs.offset = 0;
+      void renderRuns();
+    });
+  });
+  document.getElementById("runs-refresh")?.addEventListener("click", () => void renderRuns());
+  document.getElementById("runs-prev")?.addEventListener("click", () => {
+    state.runs.offset = Math.max(0, state.runs.offset - 50);
+    void renderRuns();
+  });
+  document.getElementById("runs-next")?.addEventListener("click", () => {
+    state.runs.offset += 50;
+    void renderRuns();
+  });
+
+  if (focusSearch) {
+    queueMicrotask(() => {
+      const input = document.getElementById("runs-q");
+      if (input) {
+        input.focus();
+        input.setSelectionRange(input.value.length, input.value.length);
+      }
+    });
+  }
+
+  if (hasActiveRun(data.runs || []) || Number(state.health?.running ?? 0) > 0) {
+    startRunsAutoRefresh();
+  }
+}
+
+function startRunsAutoRefresh() {
+  if (state.runAutoTimer) clearInterval(state.runAutoTimer);
+  state.runAutoTimer = setInterval(async () => {
+    const searchInput = document.getElementById("runs-q");
+    if (searchInput && document.activeElement === searchInput) return;
+    try {
+      const data = await api(`/api/runs?${buildRunsQuery().toString()}`);
+      state.runs.total = data.total ?? 0;
+      const tbody = document.getElementById("runs-body");
+      if (tbody) tbody.innerHTML = runRowsHtml(data.runs || []);
+      bindRunRows();
+      paintRange(data);
+      if (!hasActiveRun(data.runs || [])) {
+        clearInterval(state.runAutoTimer);
+        state.runAutoTimer = null;
+      }
+    } catch {
+      /* keep the last table on transient refresh errors */
+    }
+  }, 3000);
+}
+
 export async function renderRun(id) {
+  clearRunLive();
+  const previousRunId = state.runDetail?.run?.id ?? null;
   const detail = await api(`/api/runs/${encodeURIComponent(id)}`);
   state.runDetail = detail;
-  if (state.runStep == null || !detail.steps.some((step) => step.step === state.runStep)) {
-    state.runStep = detail.steps.length ? detail.steps[detail.steps.length - 1].step : null;
-  }
-  state.runTab = state.runTab || "output";
   const run = detail.run;
+  const steps = detail.steps || [];
+  const logs = detail.logs || [];
+  if (previousRunId !== run.id) {
+    state.runStep = null;
+    state.runLogStep = null;
+    state.runTab = "output";
+  }
+  if (state.runStep == null || !steps.some((step) => step.step === state.runStep)) {
+    state.runStep = steps.length ? steps[steps.length - 1].step : null;
+    state.runLogStep = null;
+  }
+  if (state.runTab !== "output" && state.runTab !== "logs" && state.runTab !== "event") {
+    state.runTab = "output";
+  }
+  const active = run.status === "running" || run.status === "queued" || run.status === "suspended";
+  const workflowHref = "#/workflows/" + encodeURIComponent(run.workflow);
+
   topbar.innerHTML = `
-    <div style="min-width:0">
-      <div class="crumbs"><a href="#/runs">Runs</a><span class="sep">/</span><span class="mono">${h(shortId(run.id))}</span></div>
-      <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap"><h1>${h(run.workflow)}</h1>${statusBadge(run.status)}${envBadge(state.env)}</div>
+    <div class="topbar-title">
+      <div class="crumbs"><a href="#/runs">${h(t("runs.backToRuns"))}</a><span class="sep">/</span><span class="mono">${h(shortId(run.id))}</span></div>
+      <div style="display:flex;align-items:center;gap:8px;min-width:0">
+        <h1><a class="workflow-link" href="${workflowHref}" data-testid="run-workflow-link">${h(run.workflow)}</a></h1>
+        ${statusBadge(run.status)}
+      </div>
     </div>
     <div class="spacer"></div>
     <div class="toolbar">
-      ${run.status === "running" || run.status === "suspended" || run.status === "queued" ? `<button class="btn danger" id="run-cancel">Cancel</button>` : `<button class="btn" id="run-replay">Replay</button>`}
-      <button class="btn" id="run-refresh">Refresh</button>
+      ${run.status === "suspended" ? `<button type="button" class="btn" id="run-resume" data-testid="run-resume">${h(t("runs.resume"))}</button>` : ""}
+      ${active ? `<button type="button" class="btn danger" id="run-cancel" data-testid="run-cancel">${h(t("runs.cancel"))}</button>` : `<button type="button" class="btn" id="run-replay" data-testid="run-replay">${h(t("runs.replay"))}</button>`}
+      <button type="button" class="btn" id="run-refresh" data-testid="run-refresh">${h(t("common.refresh"))}</button>
     </div>`;
-  const cancel = document.getElementById("run-cancel");
-  if (cancel) {
-    cancel.addEventListener("click", async () => {
-      if (!(await confirmDialog("Cancel run", "Cancel this run now? Any running child process will be terminated.", "Cancel run"))) return;
-      try {
-        await api(`/api/runs/${encodeURIComponent(run.id)}/cancel`, "POST", {});
-        toast("Cancellation requested");
-        setTimeout(() => renderRun(run.id), 300);
-      } catch (err) {
-        toast(err.message, "err");
-      }
-    });
-  }
-  const replay = document.getElementById("run-replay");
-  if (replay) {
-    replay.addEventListener("click", async () => {
-      try {
-        const queued = await api(`/api/runs/${encodeURIComponent(run.id)}/replay`, "POST", {});
-        toast("Replay started");
-        location.hash = "#/runs/" + encodeURIComponent(queued.runId);
-      } catch (err) {
-        toast(err.message, "err");
-      }
-    });
-  }
-  document.getElementById("run-refresh").addEventListener("click", () => renderRun(run.id));
 
-  const stepRows = detail.steps
+  document.getElementById("run-refresh")?.addEventListener("click", () => void renderRun(run.id));
+  document.getElementById("run-cancel")?.addEventListener("click", async () => {
+    const ok = await confirmDialog(
+      t("runs.cancelTitle"),
+      t("runs.cancelMessage"),
+      t("runs.cancelConfirm")
+    );
+    if (!ok) return;
+    try {
+      await api(`/api/runs/${encodeURIComponent(run.id)}/cancel`, "POST", {});
+      toast(t("runs.cancelRequested"));
+      setTimeout(() => void renderRun(run.id), 300);
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+  document.getElementById("run-replay")?.addEventListener("click", async () => {
+    try {
+      const queued = await api(`/api/runs/${encodeURIComponent(run.id)}/replay`, "POST", {});
+      toast(t("runs.replayStarted"));
+      location.hash = "#/runs/" + encodeURIComponent(queued.runId);
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+  document.getElementById("run-resume")?.addEventListener("click", async () => {
+    try {
+      await api(`/api/runs/${encodeURIComponent(run.id)}/resume`, "POST", {});
+      toast(t("runs.resumeRequested"));
+      setTimeout(() => void renderRun(run.id), 300);
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  const stepRows = steps
     .map(
-      (step) => `<div class="step-row ${step.step === state.runStep ? "selected" : ""}" data-run-step="${h(step.step)}">
-      ${statusBadge(step.status)}<span class="mono">${h(step.step)}</span><span class="spacer"></span><span class="muted mono-sm">${h(fmtDuration(step.duration_ms))}</span>
-    </div>`
+      (step) => `<button type="button" class="run-step${step.step === state.runStep ? " selected" : ""}" data-run-step="${h(step.step)}" data-testid="run-step" data-step-status="${h(step.status)}">
+        <span class="timeline-step-dot ${h(step.status)}"></span>
+        <span class="run-step-main">
+          <span class="run-step-name">${h(step.step)}</span>
+          <span class="run-step-sub">${h(statusLabel(step.status))}</span>
+        </span>
+        <span class="run-step-duration">${h(fmtDuration(step.duration_ms))}</span>
+      </button>`
     )
     .join("");
+
   view.innerHTML = `
-    ${run.status === "suspended" ? `<div class="banner warn" style="margin-bottom:12px"><strong>Suspended.</strong>&nbsp;The run is waiting on a persisted delay and will resume automatically.</div>` : ""}
+    ${run.status === "suspended" ? `<div class="banner warn" style="margin-bottom:12px"><strong>${h(t("runs.suspendedTitle"))}</strong>&nbsp;${h(t("runs.suspendedMessage"))}</div>` : ""}
     <div class="grid-3">
-      <div class="card stat"><div class="label">Status</div><div class="value" style="font-size:18px" data-testid="run-status" data-status="${h(run.status)}">${statusBadge(run.status)}</div><div class="sub">trigger ${h(run.trigger)}</div></div>
-      <div class="card stat"><div class="label">Duration</div><div class="value">${h(fmtDuration(run.duration_ms))}</div><div class="sub">${h(fmtTime(run.started_at))}</div></div>
-      <div class="card stat"><div class="label">Run id</div><div class="value mono" style="font-size:13px;word-break:break-all">${h(run.id)}</div><div class="sub">${detail.steps.length} steps · ${detail.logs.length} logs</div></div>
+      <div class="stat-card">
+        <div class="stat-label">${h(t("runs.status"))}</div>
+        <div class="stat-value" style="font-size:18px" data-testid="run-status" data-status="${h(run.status)}">${statusBadge(run.status)}</div>
+        <div class="stat-sub">${h(t("runs.trigger"))} ${h(run.trigger)}</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">${h(t("common.duration"))}</div>
+        <div class="stat-value">${h(fmtDuration(run.duration_ms))}</div>
+        <div class="stat-sub">${h(fmtTime(run.started_at))}</div>
+      </div>
+      <div class="stat-card">
+        <div class="stat-label">${h(t("runs.runId"))}</div>
+        <div class="stat-value mono" style="font-size:12.5px;word-break:break-all">${h(run.id)}</div>
+        <div class="stat-sub">${h(t("runs.stepCount", { count: steps.length, logs: logs.length }))}</div>
+      </div>
     </div>
-    ${run.error ? `<div class="banner err" style="margin-top:12px"><strong>Error:</strong>&nbsp;${h(run.error)}</div>` : ""}
+    ${run.error ? `<div class="banner err" style="margin-top:12px"><strong>${h(t("common.error"))}:</strong>&nbsp;${h(run.error)}</div>` : ""}
     <div class="split" style="margin-top:14px">
       <div class="card steps-panel">
-        <div class="card-head"><h2>Steps</h2><span class="spacer"></span><span class="meta-line">${detail.steps.length}</span></div>
-        ${stepRows || `<div class="empty">No steps recorded yet.</div>`}
+        <div class="card-head"><h2>${h(t("runs.steps"))}</h2><span class="spacer"></span><span class="meta-line">${steps.length}</span></div>
+        ${stepRows ? `<div class="run-timeline" data-testid="run-step-timeline">${stepRows}</div>` : `<div class="empty">${h(t("runs.noSteps"))}</div>`}
       </div>
-      <div class="card">
+      <div class="card" style="overflow:hidden">
         <div class="tabs">
-          <button data-run-tab="output" class="${state.runTab === "output" ? "active" : ""}">Output</button>
-          <button data-run-tab="logs" class="${state.runTab === "logs" ? "active" : ""}">Logs</button>
-          <button data-run-tab="event" class="${state.runTab === "event" ? "active" : ""}">Event</button>
+          <button type="button" data-run-tab="output" class="${state.runTab === "output" ? "active" : ""}">${h(t("runs.output"))}</button>
+          <button type="button" data-run-tab="logs" class="${state.runTab === "logs" ? "active" : ""}">${h(t("runs.logs"))}<span class="badge gray" style="padding:0 5px;font-size:10px">${logs.length}</span></button>
+          <button type="button" data-run-tab="event" class="${state.runTab === "event" ? "active" : ""}">${h(t("runs.event"))}</button>
         </div>
         <div class="results-body" id="run-tab-body"></div>
       </div>
     </div>`;
-  paintRunTab();
-  view.querySelectorAll("[data-run-step]").forEach((row) => {
-    row.addEventListener("click", () => {
-      state.runStep = row.dataset.runStep;
-      state.runTab = "output";
-      view.querySelectorAll("[data-run-step]").forEach((candidate) => candidate.classList.remove("selected"));
-      row.classList.add("selected");
-      paintRunTab();
-    });
-  });
+
   view.querySelectorAll("[data-run-tab]").forEach((button) => {
     button.addEventListener("click", () => {
       state.runTab = button.dataset.runTab;
@@ -193,21 +384,77 @@ export async function renderRun(id) {
       paintRunTab();
     });
   });
+  view.querySelectorAll("[data-run-step]").forEach((row) => {
+    row.addEventListener("click", () => {
+      state.runStep = row.dataset.runStep;
+      state.runLogStep = row.dataset.runStep;
+      state.runTab = "logs";
+      view.querySelectorAll("[data-run-step]").forEach((candidate) => candidate.classList.toggle("selected", candidate === row));
+      view.querySelectorAll("[data-run-tab]").forEach((candidate) => candidate.classList.toggle("active", candidate.dataset.runTab === "logs"));
+      paintRunTab();
+    });
+  });
+  paintRunTab();
 
   if (run.status === "queued" || run.status === "running" || run.status === "suspended") {
     startRunStream(run.id);
   }
 }
 
+function selectedStep() {
+  if (!state.runDetail) return null;
+  return (state.runDetail.steps || []).find((entry) => entry.step === state.runStep) || null;
+}
+
+function filteredLogs() {
+  const all = state.runDetail?.logs || [];
+  if (!state.runLogStep) return all;
+  return all.filter((log) => log.step === state.runLogStep);
+}
+
+function logLine(log) {
+  return `<div class="log-line ${h(log.level)}"><span class="ts">${h(fmtTime(log.ts))}</span>${log.step ? `<span class="step">${h(log.step)}</span>` : ""}<span class="msg">${h(log.message)}</span></div>`;
+}
+
+function logsText(logs) {
+  return logs
+    .map((log) => `[${log.ts}]${log.step ? ` [${log.step}]` : ""} ${String(log.level || "info").toUpperCase()} ${log.message}`)
+    .join("\n");
+}
+
 function paintRunTab() {
   const box = document.getElementById("run-tab-body");
   if (!box || !state.runDetail) return;
+
   if (state.runTab === "logs") {
-    box.innerHTML = `<div class="log-list" id="run-log-box" data-testid="run-logs">${state.runDetail.logs.map(logLine).join("")}</div>`;
+    const logs = filteredLogs();
+    const filter = state.runLogStep
+      ? `<div class="log-filter-bar">
+          <span>${h(t("runs.logsFiltered", { step: state.runLogStep }))}</span>
+          <span class="spacer"></span>
+          <button type="button" class="btn xs" id="run-logs-all" data-testid="run-logs-all">${h(t("runs.showAllLogs"))}</button>
+        </div>`
+      : "";
+    box.innerHTML = `
+      <div class="results-toolbar">
+        <span class="section-label">${h(t("runs.logs"))}</span>
+        <span class="spacer"></span>
+        <button type="button" class="btn xs" id="run-copy-logs" data-testid="copy-logs">${h(t("runs.copyLogs"))}</button>
+      </div>
+      ${filter}
+      <div class="log-list" id="run-log-box" data-testid="run-logs">${logs.length ? logs.map(logLine).join("") : `<div class="log-empty">${h(t("runs.noLogs"))}</div>`}</div>`;
     const logBox = document.getElementById("run-log-box");
     if (logBox) logBox.scrollTop = logBox.scrollHeight;
+    document.getElementById("run-logs-all")?.addEventListener("click", () => {
+      state.runLogStep = null;
+      paintRunTab();
+    });
+    document.getElementById("run-copy-logs")?.addEventListener("click", () => {
+      copyText(logsText(logs), t("runs.copiedLogs"));
+    });
     return;
   }
+
   if (state.runTab === "event") {
     let event = null;
     try {
@@ -215,37 +462,62 @@ function paintRunTab() {
     } catch {
       event = state.runDetail.run.event;
     }
-    box.innerHTML = `<pre class="json">${h(JSON.stringify(event, null, 2))}</pre>`;
+    const text = JSON.stringify(event, null, 2);
+    box.innerHTML = `
+      <div class="results-toolbar">
+        <span class="section-label">${h(t("runs.eventPayload"))}</span>
+        <span class="spacer"></span>
+        <button type="button" class="btn xs" id="run-copy-event" data-testid="copy-event">${h(t("runs.copyEvent"))}</button>
+      </div>
+      <pre class="json" data-testid="run-event">${h(text)}</pre>`;
+    document.getElementById("run-copy-event")?.addEventListener("click", () => {
+      copyText(text, t("runs.copiedEvent"));
+    });
     return;
   }
-  const step = state.runDetail.steps.find((entry) => entry.step === state.runStep);
-  if (step) {
-    box.innerHTML = `<div class="meta-line" style="margin-bottom:8px">${statusBadge(step.status)}<span class="mono">${h(step.step)}</span><span>${h(fmtDuration(step.duration_ms))}</span></div>${step.error ? `<div class="result-banner err">${h(step.error)}</div>` : ""}<div class="section-label" style="margin-bottom:6px">Exports</div><pre class="json">${h(JSON.stringify(step.data == null ? null : step.data, null, 2))}</pre>`;
-  } else {
-    box.innerHTML = `<pre class="json">${h(JSON.stringify({}, null, 2))}</pre>`;
-  }
-}
 
-function logLine(log) {
-  return `<div class="log-line ${h(log.level)}"><span class="ts">${h(fmtTime(log.ts))}</span>${log.step ? `<span class="step">${h(log.step)}</span>` : ""}<span class="msg">${h(log.message)}</span></div>`;
+  const step = selectedStep();
+  if (!step) {
+    box.innerHTML = `<div class="empty">${h(t("runs.noSteps"))}</div>`;
+    return;
+  }
+  const data = step.data == null ? null : step.data;
+  const text = JSON.stringify(data, null, 2);
+  box.innerHTML = `
+    <div class="results-toolbar">
+      <span class="mono" style="font-weight:600">${h(step.step)}</span>
+      ${statusBadge(step.status)}
+      <span class="muted-sm">${h(fmtDuration(step.duration_ms))}</span>
+      <span class="spacer"></span>
+      <button type="button" class="btn xs" id="run-copy-output" data-testid="copy-output">${h(t("runs.copyOutput"))}</button>
+    </div>
+    ${step.error ? `<div class="result-banner err">${h(step.error)}</div>` : ""}
+    <div class="section-label" style="margin-bottom:6px">${h(t("runs.exports"))}</div>
+    <pre class="json" data-testid="run-output">${h(text)}</pre>`;
+  document.getElementById("run-copy-output")?.addEventListener("click", () => {
+    copyText(text, t("runs.copiedOutput"));
+  });
 }
 
 function startRunStream(id) {
-  clearRunLive();
   if (!window.EventSource) return;
   const after = state.runDetail?.logs?.length
     ? state.runDetail.logs[state.runDetail.logs.length - 1].id ?? 0
     : 0;
   const source = new EventSource(
-    `/api/runs/${encodeURIComponent(id)}/stream?env=${encodeURIComponent(state.env)}&after=${after}`
+    `/api/runs/${encodeURIComponent(id)}/stream?after=${after}`
   );
   state.runSource = source;
   source.addEventListener("log", (event) => {
     try {
       const log = JSON.parse(event.data);
       if (state.runDetail) state.runDetail.logs.push(log);
+      if (state.runTab !== "logs") return;
+      if (state.runLogStep && log.step !== state.runLogStep) return;
       const box = document.getElementById("run-log-box");
       if (box) {
+        const empty = box.querySelector(".log-empty");
+        if (empty) empty.remove();
         box.insertAdjacentHTML("beforeend", logLine(log));
         box.scrollTop = box.scrollHeight;
       }
@@ -257,7 +529,7 @@ function startRunStream(id) {
     source.close();
     if (state.runSource === source) state.runSource = null;
     setTimeout(() => {
-      if (location.hash === "#/runs/" + encodeURIComponent(id)) renderRun(id);
+      if (location.hash === "#/runs/" + encodeURIComponent(id)) void renderRun(id);
     }, 150);
   });
   source.onerror = () => {

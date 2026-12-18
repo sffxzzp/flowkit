@@ -1,5 +1,4 @@
 import type { Trigger } from "../sdk/types.ts";
-import type { EnvName } from "./environments.ts";
 
 const RESERVED_PREFIXES = ["/api", "/ui", "/auth", "/login", "/metrics"] as const;
 
@@ -34,11 +33,18 @@ export function webhookBase(trigger: Trigger): string | null {
   return isReservedPath(base) ? null : base;
 }
 
-/** The environment-specific URL path for a webhook trigger. */
-export function webhookPath(trigger: Trigger, env: EnvName): string | null {
-  const base = webhookBase(trigger);
-  if (!base) return null;
-  if (base.startsWith("/hooks/")) return base.replace(/^\/hooks/, `/hooks/${env}`);
-  if (base === "/hooks") return `/hooks/${env}`;
-  return `/hooks/${env}${base}`;
+/** The public URL path for a webhook trigger. */
+export function webhookPath(trigger: Trigger): string | null {
+  return webhookBase(trigger);
+}
+
+/**
+ * Compatibility for callers that still use the old environment-scoped URL
+ * shape: `/hooks/production/<rest>` and `/hooks/development/<rest>` map to
+ * `/hooks/<rest>`. Returns null when the path has no legacy prefix.
+ */
+export function stripLegacyEnvPrefix(path: string): string | null {
+  const match = /^\/hooks\/(?:production|development)(\/.*)?$/.exec(path);
+  if (!match) return null;
+  return `/hooks${match[1] ?? ""}`;
 }

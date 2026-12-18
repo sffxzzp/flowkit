@@ -3,10 +3,10 @@
 Self-hosted automation runtime. Workflows are TypeScript files; triggers are
 webhooks, cron schedules, polls, events or the UI; each step is a code step in
 Node, Python, Bash or Go. Runs are persisted in SQLite, with a browser builder,
-run history, concurrency control, and separate `development` / `production`
-environments with versioned deploys and rollback.
+run history, concurrency control, version snapshots with diff and rollback,
+and Active / Paused workflow switches.
 
-No external services: one Bun process, two SQLite files under `.data/`.
+No external services: one Bun process and one SQLite file (`.data/flowkit.db`).
 
 ## Features
 
@@ -22,10 +22,14 @@ No external services: one Bun process, two SQLite files under `.data/`.
   resumes after a restart.
 - Per-workflow concurrency, bounded queues, `Idempotency-Key` dedupe, run
   cancellation, replay of runs and events.
-- `development` / `production` environments with deploy notes, version diffs and
-  rollback; production runs only what was deployed, never the file on disk.
-- Web UI for the builder, runs and logs, events, data stores, secrets and
-  settings; token auth optional via `FLOWKIT_TOKEN`.
+- Single runtime: edits apply immediately to triggers and steps, with an
+  Active / Paused switch per workflow; pausing skips scheduled triggers and
+  returns `503` on webhooks while manual runs and step tests still work.
+- Version snapshots with notes, visual diffs, and rollback; rollback first
+  snapshots unsnapshotted live changes so nothing is lost.
+- Modern dark-first Web UI with light theme, Chinese / English switching, IDE
+  builder, runs and logs, events, data stores, secrets and settings; token auth
+  optional via `FLOWKIT_TOKEN`.
 - Backup/restore, retention pruning, structured JSON logs, queue and metrics
   endpoints.
 
@@ -42,12 +46,15 @@ bun run dev
 ```
 
 Then open <http://127.0.0.1:3000/>. The first start creates
-`.data/development.db` and `.data/production.db` and prints the mounted webhook
-routes.
+`.data/flowkit.db` and prints the mounted webhook routes.
 
-`development` seeds declarative workflows from `workflows/` on first load;
+The runtime seeds declarative workflows from `workflows/` on first load;
 afterward, all UI edits, imports, and new workflows live in SQLite (surviving
-container rebuilds). `production` starts empty until you deploy a workflow.
+container rebuilds). If `.data/production.db` or `.data/development.db` exist
+from an older version, the first start merges them into `flowkit.db` and keeps
+the old files as `.legacy.bak`. When both old databases exist, workflows that
+live only in `development.db` are imported paused so their triggers do not fire
+unexpectedly. If only one old database exists, it becomes `flowkit.db` as-is.
 
 ## Writing a workflow
 
@@ -83,7 +90,7 @@ export default defineComponent({
 ```
 
 ```bash
-curl -s -X POST localhost:3000/hooks/development/hello \
+curl -s -X POST localhost:3000/hooks/hello \
   -H 'content-type: application/json' -d '{"name":"ada"}'
 ```
 
@@ -119,10 +126,10 @@ level so `steps.trigger.event.name` keeps working.
 
 | Type     | Fires when                          | Notes                                                          |
 | -------- | ----------------------------------- | -------------------------------------------------------------- |
-| `webhook`| An HTTP request hits its path       | Mounted under `/hooks/<env>/…` (reserved `/api`, `/ui`, `/auth`, `/login`, `/metrics` rejected); optional `secret` verifies `x-flowkit-signature: sha256=<hex>` (or `x-hub-signature-256`) |
-| `cron`   | A 5-field schedule matches          | `timezone` supported; `catchUp: true` runs once for fires missed while down. Dispatched in `production` only |
+| `webhook`| An HTTP request hits its path       | Mounted at `/hooks/<name>` (reserved `/api`, `/ui`, `/auth`, `/login`, `/metrics` rejected); old `/hooks/development/…` and `/hooks/production/…` paths still work with a warning; optional `secret` verifies `x-flowkit-signature: sha256=<hex>` (or `x-hub-signature-256`) |
+| `cron`   | A 5-field schedule matches          | `timezone` supported; `catchUp: true` runs once for fires missed while down. Runs when the workflow is enabled |
 | `poll`   | An interval elapses                 | Polls a URL, emits one event per new item, dedupes on `idField`; minimum 10s |
-| `event`  | Another workflow calls `$.emit(name)`| Same environment only                                          |
+| `event`  | Another workflow calls `$.emit(name)`| Enabled workflows listening for the event                          |
 | `manual` | UI, CLI or API run                  | The default when no trigger is declared                        |
 
 Webhook requests accept an `Idempotency-Key` header (or `idempotencyKey` in the
@@ -155,7 +162,7 @@ Workflow-level knobs: `concurrency` (parallel runs, default 1), `maxQueue`
 | `$.export(key, value)`  | Attach a named value readable by later steps and history   |
 | `$.respond(res)`        | Answer a `syncResponse` webhook                           |
 | `$.flow.exit(reason?)`  | Stop the run as `exited`                                  |
-| `$.secret(name)`        | Read a secret (environment store, then `process.env`)      |
+| `$.secret(name)`        | Read a secret (SQLite store, then `process.env`)           |
 | `$.store`               | Persistent key/value store scoped to this workflow         |
 | `$.emit(name, payload)` | Trigger every workflow listening for the event             |
 | `$.log/warn/error`      | Step-attributed log lines                                  |
@@ -194,69 +201,86 @@ Known differences when porting a Pipedream workflow:
   and missing npm packages are installed under `${FLOWKIT_DATA_DIR}/node_modules`
   (override the binary with `FLOWKIT_BUN`). Cancelling a running step terminates
   the child process immediately.
-- **Cron and poll triggers fire in `production` only**; `development` schedules
-  are listed but not dispatched.
+- **Triggers run only when the workflow is enabled.** Paused workflows skip
+  cron, poll and event dispatch, and their webhooks return `503`. Manual runs
+  and builder step tests are still allowed while paused.
 - **Python `pd.flow.exit()` exits immediately** instead of at the end of the
   step. Go steps cache compiled binaries by content hash under
   `${FLOWKIT_DATA_DIR}/go-bin` and need a Go toolchain on `PATH` (or `FLOWKIT_GO`).
 
-## Environments, deploys and rollback
+## Snapshots, rollback and pausing
 
-`development` is where you edit and test. `production` only loads workflows that
-have a deployed version from `production.db`, so drafts cannot leak into it. Deploying snapshots the
-workflow's steps and metadata; the UI shows pending changes, version history
-diffs (including step reordering), and can roll back to any earlier version.
+There is one runtime and one database. Saving a step, trigger or workflow
+setting takes effect immediately: webhooks, cron, polls and events reload
+right away. Every workflow has an Active / Paused switch. Pausing stops its
+triggers and makes its webhooks return `503 { "error": "workflow is paused" }`,
+but manual runs and step tests still work for safe debugging.
+
+Snapshots record the current steps and metadata with an optional note. The UI
+shows live changes against the active snapshot and can roll back to any
+earlier version. If the live workflow differs from the active snapshot when
+you roll back, flowkit first saves an automatic backup snapshot so edits are
+never lost. Rolling back keeps the current Active / Paused state.
 
 ```bash
-flowkit deploy api-sync --note "tighten retries"
+flowkit disable api-sync
+flowkit snapshot api-sync --note "tighten retries"
+flowkit versions api-sync
 flowkit rollback api-sync 3
+flowkit enable api-sync
 ```
 
-Cron and poll triggers are dispatched in `production` only; in `development`
-they are listed but not fired.
+`flowkit deploy` remains as a deprecated alias for `flowkit snapshot`.
 
 ## Secrets
 
-Secrets live per environment, in that environment's SQLite file, and are also
-read from `process.env` as a fallback. Manage them in the UI (Settings →
-Secrets), through the API, or:
+Secrets live in the single SQLite database and are also read from
+`process.env` as a fallback. Manage them in the UI (Settings → Secrets),
+through the API, or:
 
 ```bash
 flowkit secrets list
 flowkit secrets set SLACK_BOT_TOKEN xoxb-…
-flowkit secrets copy --to production --overwrite
+flowkit secrets delete SLACK_BOT_TOKEN
 ```
-
-Copying writes into the target environment's store; the source is untouched.
 
 ## CLI
 
 ```text
-flowkit dev                      UI + API + production scheduler + recovery
-flowkit list                     list workflows in both environments
-flowkit run <workflow> [--event '<json>'] [--file path] [--env name]
-flowkit resume [--env name]      resume runs interrupted by a crash
-flowkit logs [--workflow name] [--limit n] [--env name]
-flowkit show <runId> [--env name]
-flowkit events [--workflow name] [--env name]
-flowkit replay <runId|eventId> [--env name]
-flowkit deploy <workflow> [--note text] [--json] [--url http://host:3000]
-flowkit rollback <workflow> <version> [--url http://host:3000]
-flowkit trigger <workflow> [--payload '<json>'] [--env name] [--url http://host:3000]
-flowkit export <workflow> [--env name]
-flowkit secrets [list|set NAME VALUE|delete NAME|copy --to env] [--env name]
-flowkit backup [path] [--env name]
-flowkit restore <backup.db> [--env name]
+flowkit dev [--port N] [--host H]    UI + API + single scheduler + recovery
+flowkit list                         list workflows with ACTIVE / PAUSED state
+flowkit run <workflow> [--payload '<json>'] [--file path] [--url URL]
+flowkit enable <workflow> [--url URL]
+flowkit disable <workflow> [--url URL]
+flowkit snapshot <workflow> [--note "..."] [--json] [--url URL]
+flowkit versions <workflow> [--json] [--url URL]
+flowkit rollback <workflow> <version> [--json] [--url URL]
+flowkit logs [workflow] [--limit N] [--json]
+flowkit show <runId> [--json]
+flowkit resume [runId]               resume a suspended run (or interrupted runs)
+flowkit events [workflow] [--limit N] [--json]
+flowkit replay <eventId|runId>
+flowkit export <workflow> [--out file.ts]
+flowkit secrets [list|set KEY VALUE|delete KEY]
+flowkit backup [out.db]
+flowkit restore <in.db>
 ```
 
 ## HTTP API and auth
 
 The API is JSON under `/api`, with `/api/health` always open (used by the
-Docker healthcheck). Set `FLOWKIT_TOKEN` to require auth, accepted as a bearer
-token, an `x-flowkit-token` header, or an HMAC-signed HttpOnly session cookie
-from `POST /auth/login` (`/login`); cookie-authenticated mutations are Origin-checked.
-Unset keeps the server open, which is only safe on localhost, since the UI can
-read secrets and download the database.
+Docker healthcheck) and `/api/session` reporting whether auth is enabled and
+the current actor. There is no environment selector: old `?env=` query
+parameters and `x-flowkit-env` headers are ignored. Set `FLOWKIT_TOKEN` to
+require auth, accepted as a bearer token, an `x-flowkit-token` header, or an
+HMAC-signed HttpOnly session cookie from `POST /auth/login` (`/login`);
+cookie-authenticated mutations are Origin-checked. Unset keeps the server open,
+which is only safe on localhost, since the UI can read secrets and download
+the database.
+
+Webhooks use bare paths such as `/hooks/hello`. A request to
+`/hooks/production/hello` or `/hooks/development/hello` falls back to
+`/hooks/hello` and logs one warning so older callers keep working.
 
 ## Docker
 
@@ -288,7 +312,7 @@ docker run -d --name flowkit -p 127.0.0.1:3000:3000 -v flowkit-data:/data \
 
 `fly.toml` uses app `redream` and region `iad` from Fly.io Launch and runs
 flowkit as one always-on Machine with a persistent volume mounted at `/data`,
-reachable at `https://redream.fly.dev` over HTTPS. Two SQLite databases and
+reachable at `https://redream.fly.dev` over HTTPS. The SQLite database and
 the in-process scheduler need exactly one Machine, so keep `--ha=false` and do
 not scale above one. If your app has another name or region, change `app` and
 `primary_region` in `fly.toml` and use the same values below.
@@ -328,12 +352,11 @@ larger steps still run out of memory.
 | `PORT` / `HOST`           | `3000` / `127.0.0.1` | UI/API listener                          |
 | `FLOWKIT_DATA_DIR`        | `.data`        | SQLite and run state                           |
 | `FLOWKIT_WORKFLOWS`       | `workflows`    | Workflow directory                             |
-| `FLOWKIT_ENV`             | `development`  | Default environment for CLI commands           |
 | `FLOWKIT_TOKEN`           | unset          | Require this token for the UI/API              |
-| `FLOWKIT_ACTOR`           | `local`        | Name recorded on deploys                       |
+| `FLOWKIT_ACTOR`           | `local`        | Name recorded on snapshots                     |
 | `FLOWKIT_MAX_ACTIVE_RUNS` | `0`            | Global cap on concurrent runs (0 = unlimited)  |
 | `FLOWKIT_LOG_FORMAT`      | `text`         | `text` or `json`                               |
-| `FLOWKIT_URL`             | unset          | Default server URL for `flowkit trigger`       |
+| `FLOWKIT_URL`             | unset          | Default server URL for CLI remote commands     |
 
 Secrets may also be supplied as ordinary environment variables; `.env` is
 loaded on start (see `.env.example`).
@@ -352,7 +375,7 @@ bun run build:ui      # rebuild src/ui/vendor/codemirror.js from editor-src.js
 ```text
 src/cli.ts            CLI and the dev server entry point
 src/sdk/              defineWorkflow and the public types
-src/runtime/          store, runner, scheduler, queue, deploys, code steps
+src/runtime/          store, runner, scheduler, queue, snapshots, code steps
 src/server/           HTTP API, auth, webhook route mounting
 src/ui/               browser UI (plain JS + vendored CodeMirror bundle)
 workflows/            example workflows

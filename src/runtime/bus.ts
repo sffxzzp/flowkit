@@ -8,36 +8,31 @@ type Listener = (event: RunBusEvent) => void;
 
 const listeners = new Map<string, Set<Listener>>();
 
-function key(env: string, runId: string): string {
-  return `${env}:${runId}`;
+function emitLog(runId: string, log: RunLog): void {
+  const set = listeners.get(runId);
+  if (!set) return;
+  for (const fn of set) fn({ type: "log", log });
 }
 
-export const runBus = {
-  emitLog(env: string, runId: string, log: RunLog): void {
-    const set = listeners.get(key(env, runId));
-    if (!set) return;
-    for (const fn of set) fn({ type: "log", log });
-  },
+function emitStatus(runId: string, status: string): void {
+  const set = listeners.get(runId);
+  if (!set) return;
+  for (const fn of set) fn({ type: "status", status });
+}
 
-  emitStatus(env: string, runId: string, status: string): void {
-    const set = listeners.get(key(env, runId));
-    if (!set) return;
-    for (const fn of set) fn({ type: "status", status });
-  },
+function subscribe(runId: string, fn: Listener): () => void {
+  let set = listeners.get(runId);
+  if (!set) {
+    set = new Set();
+    listeners.set(runId, set);
+  }
+  set.add(fn);
+  return () => {
+    const current = listeners.get(runId);
+    if (!current) return;
+    current.delete(fn);
+    if (current.size === 0) listeners.delete(runId);
+  };
+}
 
-  subscribe(env: string, runId: string, fn: Listener): () => void {
-    const k = key(env, runId);
-    let set = listeners.get(k);
-    if (!set) {
-      set = new Set();
-      listeners.set(k, set);
-    }
-    set.add(fn);
-    return () => {
-      const current = listeners.get(k);
-      if (!current) return;
-      current.delete(fn);
-      if (current.size === 0) listeners.delete(k);
-    };
-  },
-};
+export const runBus = { emitLog, emitStatus, subscribe };

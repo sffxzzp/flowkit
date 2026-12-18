@@ -1,4 +1,4 @@
-import type { EnvName, RuntimeEnv } from "./environments.ts";
+import type { Runtime } from "./runtime.ts";
 import { logStructured } from "./log.ts";
 
 export interface RetentionSettings {
@@ -13,17 +13,17 @@ const DEFAULTS: RetentionSettings = {
   maxVersionsPerWorkflow: 50,
 };
 
-function storedSetting(env: RuntimeEnv, key: string, fallback: number, min = 1): number {
-  const value = Number(env.store.getSetting(key));
+function storedSetting(runtime: Runtime, key: string, fallback: number, min = 1): number {
+  const value = Number(runtime.store.getSetting(key));
   return Number.isInteger(value) && value >= min ? value : fallback;
 }
 
-export function retentionFor(env: RuntimeEnv): RetentionSettings {
+export function retentionFor(runtime: Runtime): RetentionSettings {
   return {
-    retentionDays: storedSetting(env, "retention_days", DEFAULTS.retentionDays, 0),
-    maxRunsPerWorkflow: storedSetting(env, "max_runs_per_workflow", DEFAULTS.maxRunsPerWorkflow),
+    retentionDays: storedSetting(runtime, "retention_days", DEFAULTS.retentionDays, 0),
+    maxRunsPerWorkflow: storedSetting(runtime, "max_runs_per_workflow", DEFAULTS.maxRunsPerWorkflow),
     maxVersionsPerWorkflow: storedSetting(
-      env,
+      runtime,
       "max_versions_per_workflow",
       DEFAULTS.maxVersionsPerWorkflow
     ),
@@ -31,7 +31,6 @@ export function retentionFor(env: RuntimeEnv): RetentionSettings {
 }
 
 export interface PruneSummary {
-  env: EnvName;
   runs: number;
   events: number;
   versions: number;
@@ -39,50 +38,47 @@ export interface PruneSummary {
   dbSizeBytes: number;
 }
 
-export function pruneEnvironment(env: RuntimeEnv): PruneSummary {
-  const retention = retentionFor(env);
-  const result = env.store.prune(retention);
+export function pruneRuntime(runtime: Runtime): PruneSummary {
+  const retention = retentionFor(runtime);
+  const result = runtime.store.prune(retention);
   return {
-    env: env.name,
     ...result,
-    dbSizeBytes: env.store.dbSizeBytes(),
+    dbSizeBytes: runtime.store.dbSizeBytes(),
   };
 }
 
 export interface MaintenanceHandle {
   stop: () => void;
-  runNow: () => PruneSummary[];
+  runNow: () => PruneSummary;
 }
 
 /**
- * Periodically apply each environment's retention settings. The first pass
- * waits a moment so boot time is not spent deleting history.
+ * Periodically apply the runtime's retention settings. The first pass waits a
+ * moment so boot time is not spent deleting history.
  */
 export function startMaintenance(
-  envs: Record<EnvName, RuntimeEnv>,
+  runtime: Runtime,
   options: { intervalMs?: number; log?: (message: string) => void } = {}
 ): MaintenanceHandle {
   const intervalMs = Math.max(60_000, options.intervalMs ?? 6 * 60 * 60 * 1000);
   const log = options.log ?? ((message: string) => logStructured(message));
   let stopped = false;
 
-  const runNow = (): PruneSummary[] => {
-    const summaries: PruneSummary[] = [];
-    for (const env of Object.values(envs)) {
-      try {
-        const summary = pruneEnvironment(env);
-        summaries.push(summary);
-        if (summary.runs || summary.events || summary.versions || summary.idempotency) {
-          log(
-            `[maintenance] ${env.name}: pruned ${summary.runs} runs, ${summary.events} events, ` +
-              `${summary.versions} versions, ${summary.idempotency} idempotency keys`
-          );
-        }
-      } catch (err) {
-        log(`[maintenance] ${env.name}: ${err instanceof Error ? err.message : String(err)}`);
+  const runNow = (): PruneSummary => {
+    let summary: PruneSummary;
+    try {
+      summary = pruneRuntime(runtime);
+      if (summary.runs || summary.events || summary.versions || summary.idempotency) {
+        log(
+          `[maintenance] pruned ${summary.runs} runs, ${summary.events} events, ` +
+            `${summary.versions} versions, ${summary.idempotency} idempotency keys`
+        );
       }
+    } catch (err) {
+      log(`[maintenance] ${err instanceof Error ? err.message : String(err)}`);
+      summary = { runs: 0, events: 0, versions: 0, idempotency: 0, dbSizeBytes: runtime.store.dbSizeBytes() };
     }
-    return summaries;
+    return summary;
   };
 
   const kickoff = setTimeout(() => {

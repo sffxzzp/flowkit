@@ -25,9 +25,9 @@ function alertThreshold(store: Store): number {
 }
 
 /**
- * Best-effort failure notification. The URL is stored per environment under
- * Settings; failures to notify must never affect the run itself. Alerts are
- * suppressed until `alert_after_failures` consecutive failures (default 1).
+ * Best-effort failure notification. The URL is stored in Settings; failures to
+ * notify must never affect the run itself. Alerts are suppressed until
+ * `alert_after_failures` consecutive failures (default 1).
  */
 export async function notifyFailure(
   store: Store,

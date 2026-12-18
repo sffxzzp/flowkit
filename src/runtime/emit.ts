@@ -1,20 +1,21 @@
 import type { Event } from "../sdk/types.ts";
 import { dispatch, newEventId } from "./dispatch.ts";
-import type { RuntimeEnv } from "./environments.ts";
+import type { Runtime } from "./runtime.ts";
 
 /**
- * One emitter per environment. Workflows listening on an event trigger are
- * queued in the same environment; the emitter is passed to the runner so code
- * steps can call `$.emit()`.
+ * One emitter for the runtime. Enabled workflows listening on an event trigger
+ * are queued; paused workflows are skipped. The emitter is passed to the
+ * runner so code steps can call `$.emit()`.
  */
 export function createEmitter(
-  env: RuntimeEnv,
+  runtime: Runtime,
   log: (message: string) => void = console.log
 ): (name: string, payload: unknown) => string[] {
   const emit = (name: string, payload: unknown): string[] => {
     const ids: string[] = [];
     const at = new Date().toISOString();
-    for (const workflow of env.workflows) {
+    for (const workflow of runtime.workflows) {
+      if (workflow.enabled === false) continue;
       const listening = workflow.triggers.some(
         (trigger) => trigger.type === "event" && trigger.name === name
       );
@@ -28,7 +29,7 @@ export function createEmitter(
         query: {},
         name,
       };
-      const queued = dispatch(env.store, workflow, event, { env: env.name, emit });
+      const queued = dispatch(runtime.store, workflow, event, { emit });
       if (queued) {
         queued.done.catch(() => undefined);
         ids.push(queued.runId);

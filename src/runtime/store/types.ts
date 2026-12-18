@@ -69,13 +69,16 @@ export interface WorkflowMeta {
   concurrency: number | null;
   maxQueue: number | null;
   syncResponse: boolean | null;
-  deployedVersion: number | null;
+  /** Triggers are active only when enabled is true. */
+  enabled: boolean;
+  /** Active snapshot version (stored in the deployed_version column). */
+  activeVersion: number | null;
   source?: string | null;
   updatedAt: string;
-  /** Deploy audit fields, stored with each version snapshot. */
+  /** Snapshot audit fields, stored with each version snapshot. */
   note?: string | null;
   actor?: string | null;
-  deployedAt?: string | null;
+  createdAt?: string | null;
 }
 
 export interface StoredEvent {
@@ -98,7 +101,7 @@ export interface WorkflowVersionSummary {
   createdAt: string;
   stepCount: number;
   description: string | null;
-  deployed: boolean;
+  active: boolean;
   note: string | null;
   actor: string | null;
 }

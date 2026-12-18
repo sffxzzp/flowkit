@@ -260,27 +260,41 @@ export class Store {
     concurrency?: number | null;
     maxQueue?: number | null;
     syncResponse?: boolean | null;
-    deployedVersion?: number | null;
+    enabled?: boolean;
+    activeVersion?: number | null;
     source?: string | null;
   }): void {
     this.workflows.upsertWorkflowMeta(input);
   }
 
-  setDeployedVersion(workflow: string, version: number | null): void {
-    this.workflows.setDeployedVersion(workflow, version);
+  setWorkflowEnabled(workflow: string, enabled: boolean): void {
+    this.workflows.setWorkflowEnabled(workflow, enabled);
   }
 
-  createVersion(workflow: string, steps: StoredStep[], meta: WorkflowMeta): number {
-    return this.workflows.createVersion(workflow, steps, meta);
+  setActiveVersion(workflow: string, version: number | null): void {
+    this.workflows.setActiveVersion(workflow, version);
   }
 
-  publishSnapshot(
+  createVersion(
     workflow: string,
     steps: StoredStep[],
-    meta: Omit<WorkflowMeta, "updatedAt" | "deployedVersion">,
-    audit: { note: string | null; actor: string | null; deployedAt: string }
+    meta: WorkflowMeta,
+    createdAt?: string
   ): number {
-    return this.workflows.publishSnapshot(workflow, steps, meta, audit);
+    return this.workflows.createVersion(workflow, steps, meta, createdAt);
+  }
+
+  saveSnapshot(
+    workflow: string,
+    steps: StoredStep[],
+    meta: Omit<WorkflowMeta, "updatedAt" | "activeVersion">,
+    audit: {
+      note: string | null;
+      actor: string | null;
+      createdAt?: string;
+    }
+  ): number {
+    return this.workflows.saveSnapshot(workflow, steps, meta, audit);
   }
 
   activateVersion(workflow: string, version: number): boolean {

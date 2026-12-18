@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { resolve, sep } from "node:path";
-import { ENVIRONMENTS, type EnvName, type RuntimeEnv } from "../runtime/environments.ts";
-import { isReservedPath } from "../runtime/webhooks.ts";
+import type { Runtime } from "../runtime/runtime.ts";
+import { isReservedPath, stripLegacyEnvPrefix } from "../runtime/webhooks.ts";
 import {
   authFromEnv,
   clearedCookie,
@@ -11,13 +11,13 @@ import {
   isCookieAuth,
   isSameOrigin,
   isSecureRequest,
+  loginLangFromHeader,
   loginPage,
   sessionCookie,
   tokensMatch,
 } from "./auth.ts";
 import {
   createServerContext,
-  resolveEnv,
   type RouteRequest,
   type WebhookRoute,
 } from "./context.ts";
@@ -56,7 +56,9 @@ function loadUiAsset(relPath: string): CachedAsset | null {
       ? "text/css; charset=utf-8"
       : relPath.endsWith(".html")
         ? "text/html; charset=utf-8"
-        : "text/javascript; charset=utf-8";
+        : relPath.endsWith(".svg")
+          ? "image/svg+xml"
+          : "text/javascript; charset=utf-8";
     const asset: CachedAsset = { body, contentType, etag };
     assetCache.set(relPath, asset);
     return asset;
@@ -66,14 +68,14 @@ function loadUiAsset(relPath: string): CachedAsset | null {
 }
 
 export interface AppOptions {
-  envs: Record<EnvName, RuntimeEnv>;
+  runtime: Runtime;
   port: number;
   host: string;
-  reload: (env: EnvName) => Promise<void>;
+  reload: () => Promise<void>;
   log?: (message: string) => void;
   /** Overrides FLOWKIT_TOKEN; unset keeps the server open for local use. */
   token?: string;
-  /** Recorded on deploys; defaults to FLOWKIT_ACTOR or "local". */
+  /** Recorded on snapshots; defaults to FLOWKIT_ACTOR or "local". */
   actor?: string;
 }
 
@@ -90,10 +92,11 @@ export function startApp(options: AppOptions): {
   };
 
   const ctx = createServerContext({
-    envs: options.envs,
+    runtime: options.runtime,
     reload: options.reload,
     log,
     actor: auth.actor,
+    authEnabled: Boolean(auth.token),
   });
 
   const router = new Router<RouteRequest>();
@@ -102,6 +105,8 @@ export function startApp(options: AppOptions): {
   registerRunRoutes(router);
   registerEventRoutes(router);
   registerDataRoutes(router);
+
+  const warnedLegacy = new Set<string>();
 
   const server = createServer((req, res) => {
     void handle(req, res).catch((err: unknown) => {
@@ -116,27 +121,43 @@ export function startApp(options: AppOptions): {
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
     const path = url.pathname.replace(/\/{2,}/g, "/");
     const method = (req.method ?? "GET").toUpperCase();
-    const webhookRoute = isReservedPath(path) ? undefined : ctx.findWebhook(path);
+
+    let webhookRoute: WebhookRoute | undefined;
+    let legacyWebhookPath: string | null = null;
+    if (!isReservedPath(path)) {
+      webhookRoute = ctx.findWebhook(path);
+      if (!webhookRoute) {
+        const stripped = stripLegacyEnvPrefix(path);
+        if (stripped) {
+          const matched = ctx.findWebhook(stripped);
+          if (matched) {
+            webhookRoute = matched;
+            legacyWebhookPath = stripped;
+          }
+        }
+      }
+    }
 
     // ---------------------------------------------------------------- auth
     if (auth.token) {
+      const loginLang = loginLangFromHeader(req.headers["accept-language"]);
       if (path === "/login" && method === "GET") {
         if (isAuthorized(req, auth.token)) {
           redirect(res, "/");
           return;
         }
-        sendHtml(res, 200, loginPage());
+        sendHtml(res, 200, loginPage(undefined, loginLang));
         return;
       }
       if (path === "/auth/login" && method === "POST") {
         if (!isSameOrigin(req)) {
-          sendHtml(res, 403, loginPage("Cross-origin sign-in is not allowed."));
+          sendHtml(res, 403, loginPage("Cross-origin sign-in is not allowed.", loginLang));
           return;
         }
         const raw = await readBody(req).catch(() => "");
         const provided = new URLSearchParams(raw).get("token") ?? "";
         if (!tokensMatch(provided, auth.token)) {
-          sendHtml(res, 401, loginPage("That token is not valid."));
+          sendHtml(res, 401, loginPage("That token is not valid.", loginLang));
           return;
         }
         res.writeHead(303, {
@@ -190,12 +211,15 @@ export function startApp(options: AppOptions): {
     } else if (path === "/auth/logout" && method === "POST") {
       redirect(res, "/");
       return;
+    } else if (path === "/login" && method === "GET") {
+      redirect(res, "/");
+      return;
     }
 
     // -------------------------------------------------------------- static UI
     if (path.startsWith("/ui/") && method === "GET") {
       const rel = path.slice("/ui/".length);
-      if (/^[a-zA-Z0-9_/-]+\.(js|css)$/.test(rel)) {
+      if (/^[a-zA-Z0-9_/-]+\.(js|css|svg)$/.test(rel)) {
         const asset = loadUiAsset(rel);
         if (asset) {
           if (req.headers["if-none-match"] === asset.etag) {
@@ -242,12 +266,7 @@ export function startApp(options: AppOptions): {
     // ------------------------------------------------------------- API router
     const matched = router.match(method, path);
     if (matched) {
-      const env = resolveEnv(options.envs, req, url);
-      if (!env) {
-        sendJson(res, 400, { error: `unknown environment; use one of ${ENVIRONMENTS.join(", ")}` });
-        return;
-      }
-      await matched.handler({ req, res, url, method, path, env, ctx }, matched.params);
+      await matched.handler({ req, res, url, method, path, ctx }, matched.params);
       return;
     }
 
@@ -255,6 +274,10 @@ export function startApp(options: AppOptions): {
     if (!webhookRoute) {
       sendJson(res, 404, { error: "not found", path });
       return;
+    }
+    if (legacyWebhookPath && !warnedLegacy.has(path)) {
+      warnedLegacy.add(path);
+      log(`[webhooks] ${path} is a legacy environment-prefixed path; use ${legacyWebhookPath}`);
     }
     await handleWebhookRequest(req, res, url, method, webhookRoute, ctx);
   }

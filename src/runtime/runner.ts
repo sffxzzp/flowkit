@@ -36,8 +36,6 @@ export interface RunOptions {
   runId?: string;
   /** The run row was created as `queued`; mark it running instead of creating it. */
   queued?: boolean;
-  /** Environment name; selects the secret scope. */
-  env: string;
   /** Return checkpointed step results instead of re-running those steps. */
   resume?: boolean;
   /** Pre-populate `steps` — used by the builder's step test. */
@@ -178,7 +176,6 @@ export async function execute(
   const timeoutMs = workflow.timeoutMs ?? 60_000;
   const deadline = started + timeoutMs;
   const checkpoints = options.resume ? store.completedSteps(id) : new Map<string, unknown>();
-  const envName = options.env;
   const signal = registerRunController(id);
 
   // Build secret map without exposing FLOWKIT_* system env variables.
@@ -215,7 +212,7 @@ export async function execute(
   } else {
     store.createRun({ id, workflow: workflow.name, trigger: event.type, startedAt, event });
   }
-  runBus.emitStatus(envName, id, "running");
+  runBus.emitStatus(id, "running");
 
   const exports: Record<string, unknown> = {};
   const steps: Record<string, unknown> = { ...(options.seedSteps ?? {}) };
@@ -224,8 +221,8 @@ export async function execute(
   const log = (step: string | undefined, level: "info" | "warn" | "error", message: string): void => {
     const safe = redact(message);
     const entry = store.log(id, step ?? null, level, safe);
-    runBus.emitLog(envName, id, entry);
-    logStructured(safe, { level, env: envName, workflow: workflow.name, runId: id, step });
+    runBus.emitLog(id, entry);
+    logStructured(safe, { level, workflow: workflow.name, runId: id, step });
   };
 
   if (options.resume) log(undefined, "warn", `resuming run (${checkpoints.size} step(s) already done)`);
@@ -239,7 +236,7 @@ export async function execute(
       durationMs: 0,
       error: null,
     });
-    runBus.emitStatus(envName, id, "cancelled");
+    runBus.emitStatus(id, "cancelled");
     clearCancel(id);
     return { id, workflow: workflow.name, status: "cancelled", durationMs: 0, exports };
   }
@@ -451,12 +448,33 @@ export async function execute(
   };
 
   const stepApi: StepApi = {
-    run: runStep,
+    run: <T>(name: string, fn: (ctx: StepContext) => T | Promise<T>, opts?: StepOptions) => {
+      let recorded = false;
+      return runStep<T>(
+        name,
+        async (ctx) => {
+          if (!recorded) {
+            recorded = true;
+            try {
+              const source = Function.prototype.toString.call(fn);
+              if (source && !/\{\s*\[native code\]\s*\}/.test(source)) {
+                store.saveStepMeta(id, name, "node", source);
+              }
+            } catch {
+              // metadata is best effort
+            }
+          }
+          return fn(ctx);
+        },
+        opts
+      );
+    },
     code,
     async delay(name: string, ms: number, opts?: Pick<StepOptions, "condition">) {
       await runStep(
         name,
         async () => {
+          if (options.dryRun) return { delayedMs: ms };
           const existing = store.getSuspension(id);
           if (existing && existing.step === name) {
             const resumeAt = Date.parse(existing.resumeAt);
@@ -528,7 +546,7 @@ export async function execute(
       error: error ?? null,
     });
   }
-  runBus.emitStatus(envName, id, status);
+  runBus.emitStatus(id, status);
   clearCancel(id);
 
   const result: RunResult = { id, workflow: workflow.name, status, error, durationMs, exports, response };
