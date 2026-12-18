@@ -82,14 +82,14 @@ async function ensureNodeDependencies(source: string, input: CodeRunInput): Prom
   }
   if (missing.length === 0) return;
 
-  input.log(`installing npm packages: ${missing.join(", ")}`);
+  input.log(`installing packages: ${missing.join(", ")}`);
   const result = await runProcess(
-    process.env.FLOWKIT_NPM ?? "npm",
-    ["install", "--no-save", "--no-package-lock", "--no-audit", "--no-fund", ...missing],
+    process.env.FLOWKIT_BUN ?? "bun",
+    ["add", "--no-save", "--omit=dev", ...missing],
     { cwd: process.cwd(), env: process.env, timeoutMs: 180_000 }
   );
   if (result.code !== 0) {
-    input.log(`npm install failed: ${result.stderr.trim().slice(0, 800)}`, "error");
+    input.log(`bun add failed: ${result.stderr.trim().slice(0, 800)}`, "error");
   }
 }
 

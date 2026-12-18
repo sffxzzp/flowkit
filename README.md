@@ -6,7 +6,7 @@ Node, Python, Bash or Go. Runs are persisted in SQLite, with a browser builder,
 run history, concurrency control, and separate `development` / `production`
 environments with versioned deploys and rollback.
 
-No external services: one Node process, two SQLite files under `.data/`.
+No external services: one Bun process, two SQLite files under `.data/`.
 
 ## Features
 
@@ -31,14 +31,14 @@ No external services: one Node process, two SQLite files under `.data/`.
 
 ## Requirements
 
-- Node.js >= 23.6 (the runtime and CLI run `.ts` files directly).
+- Bun >= 1.4 (the runtime and the CLI run `.ts` files directly).
 - Optional, per step language: `python3`, `bash`, and a Go toolchain.
 
 ## Quick start
 
 ```bash
-npm install
-npm run dev
+bun install
+bun run dev
 ```
 
 Then open <http://127.0.0.1:3000/>. The first start creates
@@ -165,7 +165,7 @@ code and renaming the language. What works as in Pipedream:
 
 | Area    | Supported                                                                    |
 | ------- | ---------------------------------------------------------------------------- |
-| Node    | `export default defineComponent({ async run({ steps, $ }) })`, `return` → `steps.<name>.$return_value`, `$.export`, `$.respond`, `$.flow.exit`, `process.env`, automatic npm install |
+| Node    | `export default defineComponent({ async run({ steps, $ }) })`, `return` → `steps.<name>.$return_value`, `$.export`, `$.respond`, `$.flow.exit`, `process.env`, automatic package install |
 | Python  | `def handler(pd)`, `pd.steps`, returning a dict, `pd.export`, `pd.respond`, `pd.flow.exit`, `print` → logs, PyPI auto-install (incl. `# pipedream add-package`) |
 | Bash    | `$PIPEDREAM_STEPS` and `$PIPEDREAM_EXPORTS` with `key:json=<json>` lines      |
 | Go      | `func main()`, `pd.Steps`, `pd.Export`, `pd.Respond`, `pd.Unmarshal` / `pd.MustUnmarshal`, `pd.StepsEnv` / `pd.ExportsEnv` |
@@ -186,8 +186,10 @@ Known differences when porting a Pipedream workflow:
 - **No destinations or connected accounts.** `$.send.*`, `$.service`, app props
   and `this.<app>.$auth` are unavailable; keep tokens in Secrets and call the
   API with `fetch`. Sources/app triggers become webhook, poll or cron triggers.
-- **Node steps run as ESM in-process**, so `require()` is unavailable; use
-  `import`. Code runs in the server process, not a separate sandbox.
+- **Node steps run on Bun as ESM in-process**, so `require()` is unavailable;
+  use `import`. Code runs in the server process, not a separate sandbox, and
+  missing npm packages are installed with `bun add --no-save --omit=dev`
+  (override the binary with `FLOWKIT_BUN`).
 - **Cron and poll triggers fire in `production` only**; `development` schedules
   are listed but not dispatched.
 - **Python `pd.flow.exit()` exits immediately** instead of at the end of the
@@ -257,8 +259,9 @@ database.
 docker compose up -d --build
 ```
 
-The image includes Node, Python, Bash, Go and common CLI tools, drops to the
-unprivileged `node` user, and stores state in the `/data` volume. Compose binds
+The image includes Bun (which runs both the server and Node code steps),
+Python, Bash, Go and common CLI tools, drops to the unprivileged `bun` user,
+and stores state in the `/data` volume. Compose binds
 `127.0.0.1:3000:3000` on purpose — put your own reverse proxy and auth in front
 before exposing it.
 
@@ -295,10 +298,10 @@ loaded on start (see `.env.example`).
 ## Development
 
 ```bash
-npm run typecheck     # tsc --noEmit
-npm test              # node:test suites (runtime, CLI, features)
-npm run test:ui       # Playwright smoke tests against a fixture server
-npm run build:ui      # rebuild src/ui/vendor/codemirror.js from editor-src.js
+bun run typecheck     # tsc --noEmit
+bun test              # runtime, CLI, features and integration suites
+bun run test:ui       # Playwright smoke tests against a fixture server
+bun run build:ui      # rebuild src/ui/vendor/codemirror.js from editor-src.js
 ```
 
 ## Layout

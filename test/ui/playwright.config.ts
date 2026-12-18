@@ -19,7 +19,7 @@ export default defineConfig({
     screenshot: "only-on-failure",
   },
   webServer: {
-    command: `node test/ui/server.ts`,
+    command: `bun test/ui/server.ts`,
     cwd: resolve(import.meta.dirname, "..", ".."),
     url: `${baseURL}/api/health`,
     reuseExistingServer: false,

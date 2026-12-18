@@ -1,6 +1,5 @@
 import { readdirSync } from "node:fs";
 import { extname, join } from "node:path";
-import { pathToFileURL } from "node:url";
 import type { Workflow } from "../sdk/types.ts";
 
 const LOADABLE = new Set([".ts", ".mts", ".js", ".mjs"]);
@@ -18,9 +17,10 @@ export async function loadWorkflows(dir: string): Promise<Workflow[]> {
   const workflows: Workflow[] = [];
   const stamp = `${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
   for (const file of files) {
-    // A fresh query string busts Node's module cache, so creating, deleting or
-    // editing a workflow file is picked up without a restart.
-    const module = (await import(`${pathToFileURL(join(dir, file)).href}?v=${stamp}`)) as {
+    // A fresh query string busts the module cache, so creating, deleting or
+    // editing a workflow file is picked up without a restart. Bun ignores the
+    // query on file:// URLs, so use a plain path.
+    const module = (await import(`${join(dir, file)}?v=${stamp}`)) as {
       default?: Workflow;
     };
     const workflow = module.default;
