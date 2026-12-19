@@ -892,6 +892,20 @@ test("mobile layout keeps tools, scrollable filters, collapsible rail, and cappe
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(
     true
   );
+
+  await page.setViewportSize({ width: 375, height: 812 });
+  await page.goto("/#/");
+  await page.getByTestId("view-list").click();
+  await expect(page.getByTestId("workflow-table").first()).toBeVisible();
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)
+  ).toBe(true);
+
+  await page.goto("/#/secrets");
+  await expect(page.locator(".secrets-table")).toBeVisible();
+  expect(
+    await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)
+  ).toBe(true);
 });
 
 test("mobile add-step menu stays visible with a single step on a narrow screen", async ({

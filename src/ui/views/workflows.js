@@ -336,10 +336,12 @@ function paintWorkflowGrid() {
       <tr class="clickable wf-row${enabled ? "" : " is-paused"}" data-testid="workflow-row" data-workflow="${h(wf.name)}" data-enabled="${enabled}" data-status="${h(lastRun?.status || "idle")}">
         <td data-label="${h(t("workflows.colWorkflow"))}">
           <div class="wf-row-title">
-            <span class="wf-name" title="${h(wf.name)}">${h(title)}</span>
+            <span class="wf-row-heading">
+              <span class="wf-name" title="${h(wf.name)}">${h(title)}</span>
+              ${version ? `<span class="badge purple" data-testid="workflow-version">v${h(version)}</span>` : ""}
+            </span>
             ${wf.category ? `<span class="badge blue" data-testid="workflow-category">${h(wf.category)}</span>` : ""}
             ${wf.declarative === false ? `<span class="badge amber">${h(t("workflows.codeFirst"))}</span>` : ""}
-            ${version ? `<span class="badge purple" data-testid="workflow-version">v${h(version)}</span>` : ""}
             ${hasLiveDiff(wf) ? `<span class="badge amber">${h(t("workflows.unsnapshotted"))}</span>` : ""}
           </div>
           <div class="cell-sub">${h(wf.description || (wf.displayName ? wf.name : t("workflows.noDescription")))}</div>
