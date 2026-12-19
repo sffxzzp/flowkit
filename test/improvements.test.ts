@@ -886,5 +886,289 @@ test("auth rate limiter blocks repeated failed logins per IP with 429 and Retry-
   assert.equal(otherIp.status, 303);
 });
 
+test("renameWorkflow migrates data, runs, events, hooks, snapshots, and rejects conflicts", async () => {
+  const codeFile = join(workflowsDir, "rename-code.ts");
+  try {
+    const imported = await call("/api/workflows/import", {
+      method: "POST",
+      body: JSON.stringify({
+        name: "rename-src",
+        triggers: [
+          { type: "manual" },
+          { type: "webhook", path: "/hooks/rename-src", method: "POST" },
+          { type: "webhook", path: "/hooks/rename-src/sub", method: "POST" },
+          { type: "webhook", path: "/hooks/rename-self", method: "POST" },
+          { type: "webhook", path: "/custom/rename-keep", method: "POST" },
+        ],
+        steps: [
+          { name: "first", language: "bash", code: "echo rename-first" },
+          {
+            name: "second",
+            language: "node",
+            code: "export default defineComponent({ async run() { return { ok: true }; } });",
+          },
+        ],
+      }),
+    });
+    assert.equal(imported.status, 200);
+
+    const snapshot = await call("/api/workflows/rename-src/versions", {
+      method: "POST",
+      body: JSON.stringify({ note: "pre-rename" }),
+    });
+    assert.equal(snapshot.status, 200);
+
+    const kvSet = await call("/api/kv", {
+      method: "PUT",
+      body: JSON.stringify({ namespace: "rename-src", key: "counter", value: { count: 7 } }),
+    });
+    assert.equal(kvSet.status, 200);
+
+    const started = await call("/api/workflows/rename-src/run", {
+      method: "POST",
+      headers: { "idempotency-key": "rename-idem-1" },
+      body: JSON.stringify({ payload: { rename: true } }),
+    });
+    assert.equal(started.status, 202);
+    const runId = started.body.runId as string;
+    const finished = await waitRun(runId);
+    assert.equal(finished.run.status, "succeeded");
+    runtime.store.setSuspension({
+      runId,
+      workflow: "rename-src",
+      step: "first",
+      resumeAt: new Date().toISOString(),
+    });
+
+    for (const [name, triggers] of [
+      ["rename-existing", [{ type: "manual" }]],
+      ["hook-owner", [{ type: "webhook", path: "/hooks/rename-conflict", method: "POST" }]],
+    ] as const) {
+      const res = await call("/api/workflows/import", {
+        method: "POST",
+        body: JSON.stringify({
+          name,
+          triggers,
+          steps: [{ name: "one", language: "bash", code: "echo one" }],
+        }),
+      });
+      assert.equal(res.status, 200);
+    }
+    await call("/api/kv", {
+      method: "PUT",
+      body: JSON.stringify({ namespace: "rename-store-conflict", key: "k", value: 1 }),
+    });
+
+    const conflictCases: Array<[string, number, string]> = [
+      ["bad name!", 400, "invalid new name"],
+      ["rename-src", 400, "same name"],
+      ["rename-existing", 409, "existing workflow"],
+      ["rename-conflict", 409, "webhook route conflict"],
+      ["rename-self", 409, "self webhook path conflict"],
+      ["rename-store-conflict", 409, "data store conflict"],
+    ];
+    for (const [newName, expectedStatus, label] of conflictCases) {
+      const res = await call("/api/workflows/rename-src/rename", {
+        method: "POST",
+        body: JSON.stringify({ newName }),
+      });
+      assert.equal(res.status, expectedStatus, label);
+    }
+    assert.equal((await call("/api/workflows/rename-src")).status, 200);
+
+    const renamed = await call("/api/workflows/rename-src/rename", {
+      method: "POST",
+      body: JSON.stringify({ newName: "rename-final" }),
+    });
+    assert.equal(renamed.status, 200);
+    assert.equal(renamed.body.name, "rename-final");
+
+    assert.equal((await call("/api/workflows/rename-src")).status, 404);
+    const view = await call("/api/workflows/rename-final");
+    assert.equal(view.status, 200);
+    assert.deepEqual(
+      view.body.steps.map((step: { name: string }) => step.name),
+      ["first", "second"]
+    );
+    assert.match(view.body.steps[0].code, /rename-first/);
+    const triggers = view.body.triggers as Array<{ type: string; path?: string; method?: string }>;
+    assert.ok(triggers.some((trigger) => trigger.type === "webhook" && trigger.path === "/hooks/rename-final"));
+    assert.ok(triggers.some((trigger) => trigger.type === "webhook" && trigger.path === "/hooks/rename-final/sub"));
+    assert.ok(triggers.some((trigger) => trigger.type === "webhook" && trigger.path === "/hooks/rename-self"));
+    assert.ok(triggers.some((trigger) => trigger.type === "webhook" && trigger.path === "/custom/rename-keep"));
+    assert.ok(!JSON.stringify(triggers).includes("/hooks/rename-src"));
+    const seededNew = runtime.store.db
+      .query<{ dismissed: number }, [string]>(
+        "SELECT dismissed FROM workflow_seeded WHERE workflow = ?"
+      )
+      .get("rename-final");
+    assert.equal(seededNew?.dismissed, 0);
+    const seededOld = runtime.store.db
+      .query<{ dismissed: number }, [string]>(
+        "SELECT dismissed FROM workflow_seeded WHERE workflow = ?"
+      )
+      .get("rename-src");
+    assert.equal(seededOld?.dismissed, 1);
+
+    const versions = await call("/api/workflows/rename-final/versions");
+    assert.equal(versions.status, 200);
+    assert.equal(versions.body.versions.length, 1);
+    assert.equal(versions.body.activeVersion, 1);
+    const diff = await call("/api/workflows/rename-final/diff");
+    assert.equal(diff.status, 200);
+    assert.equal(diff.body.changed, false);
+
+    const runsNew = await call("/api/runs?workflow=rename-final");
+    assert.equal(runsNew.status, 200);
+    assert.ok(runsNew.body.runs.some((run: { id: string }) => run.id === runId));
+    assert.ok(runsNew.body.runs.every((run: { workflow: string }) => run.workflow === "rename-final"));
+    assert.equal((await call("/api/runs?workflow=rename-src")).body.total, 0);
+    const runDetail = await call(`/api/runs/${runId}`);
+    assert.equal(runDetail.body.run.workflow, "rename-final");
+
+    const eventsNew = await call("/api/events?workflow=rename-final");
+    assert.equal(eventsNew.status, 200);
+    assert.ok(eventsNew.body.events.length > 0);
+    assert.ok(eventsNew.body.events.every((event: { workflow: string }) => event.workflow === "rename-final"));
+    assert.equal((await call("/api/events?workflow=rename-src")).body.total, 0);
+    assert.equal(runtime.store.getSuspension(runId)?.workflow, "rename-final");
+    runtime.store.deleteSuspension(runId);
+
+    const kvNew = await call("/api/kv?namespace=rename-final");
+    assert.equal(kvNew.status, 200);
+    assert.equal(kvNew.body.total, 1);
+    assert.equal(kvNew.body.entries[0].key, "counter");
+    assert.deepEqual(kvNew.body.entries[0].value, { count: 7 });
+    assert.equal((await call("/api/kv?namespace=rename-src")).body.total, 0);
+    const stores = await call("/api/data-stores");
+    assert.ok(stores.body.some((store: { name: string; count: number }) => store.name === "rename-final" && store.count === 1));
+    assert.ok(!stores.body.some((store: { name: string }) => store.name === "rename-src"));
+
+    const dedup = await call("/api/workflows/rename-final/run", {
+      method: "POST",
+      headers: { "idempotency-key": "rename-idem-1" },
+      body: "{}",
+    });
+    assert.equal(dedup.status, 202);
+    assert.equal(dedup.body.deduplicated, true);
+    assert.equal(dedup.body.runId, runId);
+
+    const oldHook = await call("/hooks/rename-src", {
+      method: "POST",
+      body: JSON.stringify({ stale: true }),
+    });
+    assert.equal(oldHook.status, 404);
+    const newHook = await call("/hooks/rename-final", {
+      method: "POST",
+      auth: false,
+      body: JSON.stringify({ fresh: true }),
+    });
+    assert.equal(newHook.status, 202);
+    const subHook = await call("/hooks/rename-final/sub", {
+      method: "POST",
+      auth: false,
+      body: JSON.stringify({ sub: true }),
+    });
+    assert.equal(subHook.status, 202);
+    await waitRun(newHook.body.runId);
+    await waitRun(subHook.body.runId);
+
+    const sdk = resolve(process.cwd(), "src/sdk/index.ts");
+    writeFileSync(
+      codeFile,
+      `import { defineWorkflow } from ${JSON.stringify(sdk)};\n\n` +
+        `export default defineWorkflow({\n` +
+        `  name: "rename-code",\n` +
+        `  triggers: [{ type: "manual" }],\n` +
+        `  async run({ step }) { await step.run("one", () => ({ ok: true })); },\n` +
+        `});\n`,
+      "utf8"
+    );
+    await loadRuntimeWorkflows(runtime);
+    const codeRename = await call("/api/workflows/rename-code/rename", {
+      method: "POST",
+      body: JSON.stringify({ newName: "rename-code-next" }),
+    });
+    assert.equal(codeRename.status, 409);
+  } finally {
+    if (existsSync(codeFile)) unlinkSync(codeFile);
+    await loadRuntimeWorkflows(runtime);
+    for (const name of ["rename-final", "rename-existing", "hook-owner", "rename-code"]) {
+      await call(`/api/workflows/${name}`, { method: "DELETE" });
+    }
+    await call("/api/data-stores/rename-final", { method: "DELETE" });
+    await call("/api/data-stores/rename-store-conflict", { method: "DELETE" });
+  }
+});
+
+test("renameWorkflow does not resurrect disk-seeded declarative workflows", async () => {
+  const sdk = resolve(process.cwd(), "src/sdk/index.ts");
+  const file = join(workflowsDir, "rename-disk.ts");
+  writeFileSync(
+    file,
+    `import { defineWorkflow } from ${JSON.stringify(sdk)};\n\n` +
+      `export default defineWorkflow({\n` +
+      `  name: "rename-disk",\n` +
+      `  triggers: [\n` +
+      `    { type: "manual" },\n` +
+      `    { type: "webhook", path: "/hooks/rename-disk", method: "POST" },\n` +
+      `  ],\n` +
+      `  steps: [{ name: "echo", language: "bash", code: "echo disk" }],\n` +
+      `});\n`,
+    "utf8"
+  );
+  try {
+    await loadRuntimeWorkflows(runtime);
+    assert.ok(runtime.workflows.some((wf) => wf.name === "rename-disk" && wf.declarative));
+
+    const renamed = await call("/api/workflows/rename-disk/rename", {
+      method: "POST",
+      body: JSON.stringify({ newName: "rename-disk-next" }),
+    });
+    assert.equal(renamed.status, 200);
+    assert.equal(renamed.body.name, "rename-disk-next");
+
+    await loadRuntimeWorkflows(runtime);
+    assert.ok(!runtime.workflows.some((wf) => wf.name === "rename-disk"));
+    assert.ok(runtime.workflows.some((wf) => wf.name === "rename-disk-next"));
+    assert.equal((await call("/api/workflows/rename-disk")).status, 404);
+    const view = await call("/api/workflows/rename-disk-next");
+    assert.equal(view.status, 200);
+    assert.ok(
+      view.body.triggers.some(
+        (trigger: { type: string; path?: string }) =>
+          trigger.type === "webhook" && trigger.path === "/hooks/rename-disk-next"
+      )
+    );
+    const nextSeed = runtime.store.db
+      .query<{ dismissed: number }, [string]>(
+        "SELECT dismissed FROM workflow_seeded WHERE workflow = ?"
+      )
+      .get("rename-disk-next");
+    assert.equal(nextSeed?.dismissed, 0);
+    const oldSeed = runtime.store.db
+      .query<{ dismissed: number }, [string]>(
+        "SELECT dismissed FROM workflow_seeded WHERE workflow = ?"
+      )
+      .get("rename-disk");
+    assert.equal(oldSeed?.dismissed, 1);
+
+    const hook = await call("/hooks/rename-disk-next", {
+      method: "POST",
+      auth: false,
+      body: JSON.stringify({ disk: true }),
+    });
+    assert.equal(hook.status, 202);
+    await waitRun(hook.body.runId);
+  } finally {
+    if (existsSync(file)) unlinkSync(file);
+    await loadRuntimeWorkflows(runtime);
+    for (const name of ["rename-disk", "rename-disk-next"]) {
+      await call(`/api/workflows/${name}`, { method: "DELETE" });
+    }
+    await loadRuntimeWorkflows(runtime);
+  }
+});
+
 
 

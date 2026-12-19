@@ -139,10 +139,11 @@ function renderDrawer() {
     resizer.classList.add("dragging");
     resizer.setPointerCapture?.(event.pointerId);
     const onMove = (moveEvent) => {
-      const height = Math.min(
-        Math.max(120, shellRect.bottom - moveEvent.clientY),
-        Math.max(160, shellRect.height * 0.68)
-      );
+      const mobile = window.matchMedia?.("(max-width: 900px)")?.matches ?? false;
+      const maxHeight = mobile
+        ? Math.max(120, window.innerHeight * 0.65)
+        : Math.max(160, shellRect.height * 0.68);
+      const height = Math.min(Math.max(120, shellRect.bottom - moveEvent.clientY), maxHeight);
       builder.ui.drawerHeight = Math.round(height);
       drawer.style.setProperty("--fkb-drawer-h", `${builder.ui.drawerHeight}px`);
     };

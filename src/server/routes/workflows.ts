@@ -8,6 +8,7 @@ import { importWorkflowModule, loadWorkflows } from "../../runtime/registry.ts";
 import { execute } from "../../runtime/runner.ts";
 import { readSteps, toSeedStepInputs, workflowSourceFor } from "../../runtime/steps.ts";
 import { workflowsDir } from "../../runtime/paths.ts";
+import { renameWorkflowWebhookTriggers } from "../../runtime/webhooks.ts";
 import {
   createSnapshot,
   diffWorkflow,
@@ -294,6 +295,66 @@ export function registerWorkflowRoutes(router: Router<RouteRequest>): void {
     forgetQueue(workflow.name);
     await ctx.reload();
     sendJson(res, 200, { ok: true });
+  });
+
+  router.post("/api/workflows/{name}/rename", /^\/api\/workflows\/([^/]+)\/rename$/, async ({ req, res, ctx }, [name]) => {
+    const workflow = ctx.requireWorkflow(res, name);
+    if (!workflow) return;
+    if (!workflow.declarative) {
+      sendJson(res, 409, { error: "only declarative workflows can be renamed" });
+      return;
+    }
+    const body = await readJson(req);
+    const rawNewName =
+      typeof body?.newName === "string"
+        ? body.newName
+        : typeof body?.name === "string"
+          ? body.name
+          : "";
+    const newName = rawNewName.trim();
+    if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(newName)) {
+      sendJson(res, 400, { error: "new name must be letters, digits, dashes or underscores" });
+      return;
+    }
+    if (newName === name) {
+      sendJson(res, 400, { error: "new name must differ from the current name" });
+      return;
+    }
+    const { store } = ctx.runtime;
+    if (ctx.findWorkflow(newName) || store.getWorkflowMeta(newName)) {
+      sendJson(res, 409, { error: `workflow "${newName}" already exists` });
+      return;
+    }
+
+    let nextTriggers: Trigger[];
+    try {
+      nextTriggers =
+        body?.triggers !== undefined
+          ? validateTriggers(body.triggers)
+          : renameWorkflowWebhookTriggers(workflow.triggers ?? [], name, newName);
+    } catch (err) {
+      sendJson(res, 400, { error: `rename failed: ${errorMessage(err)}` });
+      return;
+    }
+    try {
+      assertNoRouteConflicts(ctx.runtime, name, nextTriggers);
+      store.renameWorkflow(name, newName, nextTriggers);
+    } catch (err) {
+      sendJson(res, 409, { error: errorMessage(err) });
+      return;
+    }
+
+    forgetQueue(name);
+    try {
+      await ctx.reload();
+    } catch (err) {
+      sendJson(res, 500, {
+        error: `workflow was renamed but could not be reloaded: ${errorMessage(err)}`,
+      });
+      return;
+    }
+    const renamed = ctx.findWorkflow(newName);
+    sendJson(res, 200, renamed ? ctx.describe(renamed) : { ok: true, name: newName });
   });
 
   router.get("/api/workflows/{name}/export", /^\/api\/workflows\/([^/]+)\/export$/, ({ res, ctx }, [name]) => {

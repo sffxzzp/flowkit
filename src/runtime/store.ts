@@ -248,6 +248,10 @@ export class Store {
     this.workflows.deleteWorkflowData(workflow, options);
   }
 
+  renameWorkflow(oldName: string, newName: string, nextTriggers?: Trigger[]): void {
+    this.workflows.renameWorkflow(oldName, newName, nextTriggers);
+  }
+
   getWorkflowMeta(workflow: string): WorkflowMeta | undefined {
     return this.workflows.getWorkflowMeta(workflow);
   }

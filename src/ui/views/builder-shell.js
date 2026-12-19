@@ -29,6 +29,7 @@ async function renderBuilder(name) {
           run: builder.ui.run ? { ...builder.ui.run, eventSource: null } : null,
           lastRunDetail: builder.ui.lastRunDetail,
           triggerDraft: builder.ui.triggerDraft,
+          railExpanded: builder.ui.railExpanded,
         }
       : null;
   const oldName = builder.ui?.workflow?.name;
@@ -79,6 +80,7 @@ async function renderBuilder(name) {
     overflowOpen: false,
     langRerenderScheduled: false,
     lastLang: getLang(),
+    railExpanded: previous?.railExpanded ?? false,
   };
   state.selectedStep = builder.ui.selectedStep;
   if (builder.ui.mode === "trigger" && !builder.ui.triggerDraft) builder.ui.triggerDraft = deepClone(workflow.triggers);
@@ -436,6 +438,15 @@ function renderRail() {
   const steps = stepsOf(wf);
   const runMap = statusMapForRun();
   const triggerSelected = builder.ui.mode === "trigger";
+  const railExpanded = Boolean(builder.ui.railExpanded);
+  const activeStepLabel = triggerSelected
+    ? t("builder.trigger")
+    : currentStep()?.name || "—";
+  const railSummary = t("builder.mobileStepsSummary", {
+    count: steps.length,
+    step: activeStepLabel,
+  });
+  rail.classList.toggle("expanded", railExpanded);
 
   const triggerSums = (wf.triggers || [])
     .map((trigger) => `<div class="fkb-trigger-sum ${trigger.type === "webhook" ? "mono" : ""}">${h(triggerSummary(trigger))}</div>`)
@@ -499,7 +510,11 @@ function renderRail() {
     .join("");
 
   rail.innerHTML = `
-    <div class="fkb-rail-scroll">
+    <button type="button" class="fkb-rail-toggle" data-testid="rail-toggle" aria-expanded="${railExpanded}" aria-controls="fkb-rail-scroll">
+      <span class="fkb-rail-toggle-label" data-testid="rail-toggle-summary">${h(railSummary)}</span>
+      <span class="fkb-rail-toggle-chevron" aria-hidden="true">▾</span>
+    </button>
+    <div class="fkb-rail-scroll" id="fkb-rail-scroll">
       <div class="fkb-rail-label"><span>${h(bi("流水线", "Pipeline"))}</span><span>${steps.length}</span></div>
       <div class="fkb-trigger-node ${triggerSelected ? "selected" : ""}" data-testid="trigger-card" tabindex="0" role="button" aria-label="${h(
         t("builder.editTriggers")
@@ -567,6 +582,13 @@ function bindRail() {
     });
   });
 
+  $(".fkb-rail-toggle", rail)?.addEventListener("click", () => {
+    if (!builder.ui) return;
+    builder.ui.railExpanded = !builder.ui.railExpanded;
+    rail.classList.toggle("expanded", builder.ui.railExpanded);
+    $(".fkb-rail-toggle", rail)?.setAttribute("aria-expanded", String(builder.ui.railExpanded));
+  });
+
   const triggerCard = $("[data-testid='trigger-card']", rail);
   const openTriggers = () => {
     if (!builder.ui) return;
@@ -594,6 +616,9 @@ function bindRail() {
     builder.ui.addMenuOpen = !builder.ui.addMenuOpen;
     addMenu?.classList.toggle("open", builder.ui.addMenuOpen);
     addBtn.setAttribute("aria-expanded", String(builder.ui.addMenuOpen));
+    if (builder.ui.addMenuOpen) {
+      addMenu?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
   });
   addMenu?.addEventListener("click", (event) => {
     const item = event.target.closest("[data-add-kind]");

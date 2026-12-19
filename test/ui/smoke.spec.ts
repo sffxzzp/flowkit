@@ -637,3 +637,305 @@ test("supports Chinese workflow names, categories, and visible env variables", a
   expect(envEntry?.isSecret).toBe(false);
   expect(envEntry?.value).toBe("https://example.com/api");
 });
+
+test("renames a workflow from settings, clears drafts, and navigates to the new ID", async ({
+  page,
+  request,
+}) => {
+  const imported = await request.post("/api/workflows/import", {
+    data: {
+      name: "ui-rename-src",
+      triggers: [
+        { type: "manual" },
+        { type: "webhook", path: "/hooks/ui-rename-src", method: "POST" },
+      ],
+      steps: [{ name: "echo", language: "bash", code: "echo rename ui" }],
+    },
+  });
+  expect(imported.status()).toBe(200);
+  const patched = await request.patch("/api/workflows/ui-rename-src", {
+    data: { displayName: "改名演示" },
+  });
+  expect(patched.status()).toBe(200);
+  const taken = await request.post("/api/workflows/import", {
+    data: {
+      name: "ui-rename-taken",
+      triggers: [{ type: "manual" }],
+      steps: [{ name: "one", language: "bash", code: "echo taken" }],
+    },
+  });
+  expect(taken.status()).toBe(200);
+  try {
+    await openBuilder(page, "ui-rename-src");
+    const marker = "// draft cleared on rename";
+    await appendEditorCode(page, `\n${marker}`);
+    await expect(page.getByTestId("step-dirty")).toBeVisible();
+
+    await page.getByTestId("builder-overflow").click();
+    await page.getByTestId("workflow-settings").click();
+    const dialog = page.getByTestId("workflow-settings-dialog");
+    await expect(dialog).toBeVisible();
+    const nameInput = page.getByTestId("settings-workflow-name");
+    await expect(nameInput).toBeEditable();
+    await expect(nameInput).toHaveValue("ui-rename-src");
+    await expect(page.getByTestId("settings-rename-hint")).toContainText("/hooks/<old>");
+    await expect(page.getByTestId("settings-rename-hint")).toContainText("Data Store");
+
+    // A conflicting ID still persists the other metadata fields and keeps the dialog open.
+    await nameInput.fill("ui-rename-taken");
+    await page.getByTestId("settings-display-name").fill("冲突保存演示");
+    await page.locator("#fkb-ws-description").fill("partial save description");
+    await page.getByTestId("workflow-settings-save").click();
+    await expect(page.locator("#toast")).toContainText("already exists");
+    await expect(dialog).toBeVisible();
+    await expect(page).toHaveURL(/#\/workflows\/ui-rename-src$/);
+    const partialRes = await request.get("/api/workflows/ui-rename-src");
+    expect(partialRes.status()).toBe(200);
+    const partial = (await partialRes.json()) as { displayName?: string; description?: string };
+    expect(partial.displayName).toBe("冲突保存演示");
+    expect(partial.description).toBe("partial save description");
+
+    await nameInput.fill("ui-rename-final");
+    await page.getByTestId("settings-display-name").fill("改名后的工作流");
+    await page.getByTestId("workflow-settings-save").click();
+
+    await expect(page).toHaveURL(/#\/workflows\/ui-rename-final$/);
+    await expect(page.getByTestId("builder")).toBeVisible();
+    await expect(page.locator(".fkb-wf-name")).toHaveText("改名后的工作流");
+    await expect(page.locator("#toast")).toContainText("Workflow ID updated");
+    await expect(page.getByTestId("step-dirty")).toBeHidden();
+    await expect.poll(() => editorValue(page)).not.toContain(marker);
+
+    expect((await request.get("/api/workflows/ui-rename-src")).status()).toBe(404);
+    const viewRes = await request.get("/api/workflows/ui-rename-final");
+    expect(viewRes.status()).toBe(200);
+    const view = (await viewRes.json()) as {
+      triggers?: Array<{ type?: string; path?: string }>;
+    };
+    expect(
+      view.triggers?.some(
+        (trigger) => trigger.type === "webhook" && trigger.path === "/hooks/ui-rename-final"
+      )
+    ).toBe(true);
+    expect((await request.post("/hooks/ui-rename-src", { data: { stale: true } })).status()).toBe(404);
+    expect((await request.post("/hooks/ui-rename-final", { data: { renamed: true } })).status()).toBe(202);
+  } finally {
+    await request.delete("/api/workflows/ui-rename-final");
+    await request.delete("/api/workflows/ui-rename-src");
+    await request.delete("/api/workflows/ui-rename-taken");
+  }
+});
+
+test("runs and events show workflow displayName with the ID as secondary text", async ({
+  page,
+  request,
+}) => {
+  const imported = await request.post("/api/workflows/import", {
+    data: {
+      name: "ui-zh-run",
+      triggers: [
+        { type: "manual" },
+        { type: "webhook", path: "/hooks/ui-zh-run", method: "POST" },
+      ],
+      steps: [{ name: "echo", language: "bash", code: "echo zh" }],
+    },
+  });
+  expect(imported.status()).toBe(200);
+  const patched = await request.patch("/api/workflows/ui-zh-run", {
+    data: { displayName: "中文运行演示" },
+  });
+  expect(patched.status()).toBe(200);
+  try {
+    const hookRes = await request.post("/hooks/ui-zh-run", { data: { hello: "zh" } });
+    expect(hookRes.status()).toBe(202);
+    const { runId } = (await hookRes.json()) as { runId: string };
+    await expect
+      .poll(
+        async () => {
+          const res = await request.get(`/api/runs/${runId}`);
+          return (await res.json()).run?.status;
+        },
+        { timeout: 15_000 }
+      )
+      .toBe("succeeded");
+
+    await page.goto("/#/runs?workflow=ui-zh-run");
+    const runRow = page.locator(`[data-testid="run-row"][data-run="${runId}"]`);
+    await expect(runRow).toBeVisible();
+    const runLink = runRow.locator('a[data-run-workflow="ui-zh-run"]');
+    await expect(runLink).toContainText("中文运行演示");
+    await expect(runLink.locator(".workflow-label")).toHaveAttribute("title", "ui-zh-run");
+    await expect(runRow.getByTestId("run-workflow-id")).toHaveText("ui-zh-run");
+    const runsFilter = page.getByTestId("runs-workflow-filter");
+    await expect(runsFilter).toHaveValue("ui-zh-run");
+    await expect(runsFilter.locator("option:checked")).toHaveText("中文运行演示");
+    await expect(runsFilter.locator('option[value="ui-zh-run"]')).toHaveAttribute("title", "ui-zh-run");
+
+    await runRow.locator("td").first().click();
+    await expect(page).toHaveURL(new RegExp(`#/runs/${runId}$`));
+    const detailLink = page.getByTestId("run-workflow-link");
+    await expect(detailLink).toHaveText("中文运行演示");
+    await expect(detailLink).toHaveAttribute("title", "ui-zh-run");
+    await expect(page.getByTestId("run-workflow-id")).toHaveText("ui-zh-run");
+
+    await page.goto("/#/events");
+    const eventsFilter = page.getByTestId("events-workflow-filter");
+    const zhOption = eventsFilter.locator('option[value="ui-zh-run"]');
+    await expect(zhOption).toHaveText("中文运行演示");
+    await expect(zhOption).toHaveAttribute("title", "ui-zh-run");
+    await eventsFilter.selectOption("ui-zh-run");
+    const eventRow = page.getByTestId("event-row").first();
+    await expect(eventRow).toBeVisible();
+    await expect(eventRow.locator(".workflow-label")).toHaveText("中文运行演示");
+    await expect(eventRow.locator(".workflow-label")).toHaveAttribute("title", "ui-zh-run");
+    await expect(eventRow.getByTestId("event-workflow-id")).toHaveText("ui-zh-run");
+    await expect(page.getByTestId("events-workflow-filter")).toHaveValue("ui-zh-run");
+    await expect(page.getByTestId("events-workflow-filter").locator("option:checked")).toHaveText(
+      "中文运行演示"
+    );
+
+    await eventRow.locator("td").first().click();
+    const eventDialog = page.getByTestId("event-detail-dialog");
+    await expect(eventDialog).toBeVisible();
+    const eventWorkflow = eventDialog.getByTestId("event-detail-workflow");
+    await expect(eventWorkflow).toHaveText("中文运行演示");
+    await expect(eventWorkflow).toHaveAttribute("title", "ui-zh-run");
+    await expect(eventDialog.getByTestId("event-detail-workflow-id")).toHaveText("ui-zh-run");
+    await eventDialog.locator("#dlg-foot button", { hasText: /close/i }).click();
+  } finally {
+    await request.delete("/api/workflows/ui-zh-run");
+  }
+});
+
+test("mobile layout keeps tools, scrollable filters, collapsible rail, and capped drawer", async ({
+  page,
+}) => {
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.goto("/#/runs?workflow=ui-demo");
+  await expect(page.getByTestId("runs-workflow-filter")).toBeVisible();
+
+  for (const testId of ["lang-zh", "theme-toggle", "nav-runs", "runs-filter-all"]) {
+    const box = await page.getByTestId(testId).boundingBox();
+    expect(box).not.toBeNull();
+    expect(box!.height).toBeGreaterThanOrEqual(35.5);
+  }
+  const langBox = await page.getByTestId("lang-zh").boundingBox();
+  const themeBox = await page.getByTestId("theme-toggle").boundingBox();
+  expect(langBox!.width).toBeGreaterThanOrEqual(35.5);
+  expect(themeBox!.width).toBeGreaterThanOrEqual(35.5);
+
+  const layout = await page.evaluate(() => {
+    const topbar = document.querySelector(".topbar");
+    const filter = document.querySelector(".filter-bar");
+    return {
+      noOverflow: document.documentElement.scrollWidth <= window.innerWidth + 1,
+      topbarWrap: topbar ? getComputedStyle(topbar).flexWrap : null,
+      filterOverflow: filter ? getComputedStyle(filter).overflowX : null,
+      filterScrolls: filter ? filter.scrollWidth > filter.clientWidth : false,
+    };
+  });
+  expect(layout.noOverflow).toBe(true);
+  expect(layout.topbarWrap).toBe("wrap");
+  expect(layout.filterOverflow).toBe("auto");
+  expect(layout.filterScrolls).toBe(true);
+
+  await page.getByTestId("lang-zh").click();
+  await expect(page.locator("html")).toHaveAttribute("data-lang", "zh");
+  await page.getByTestId("lang-en").click();
+  await expect(page.locator("html")).toHaveAttribute("data-lang", "en");
+  await page.getByTestId("theme-toggle").click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "light");
+  await page.getByTestId("theme-toggle").click();
+  await expect(page.locator("html")).toHaveAttribute("data-theme", "dark");
+
+  await openBuilder(page, "ui-demo");
+  const rail = page.locator("#fkb-rail");
+  const railToggle = page.getByTestId("rail-toggle");
+  await expect(railToggle).toBeVisible();
+  await expect(page.getByTestId("rail-toggle-summary")).toContainText(/Steps \(\d+\)/);
+  await expect(rail).not.toHaveClass(/expanded/);
+  await expect(page.locator("#fkb-rail-scroll")).toBeHidden();
+  await expect(page.locator(".fkb-lang-select")).toBeVisible();
+  const langSelectBox = await page.locator(".fkb-lang-select").boundingBox();
+  expect(langSelectBox!.height).toBeGreaterThanOrEqual(35.5);
+
+  await railToggle.click();
+  await expect(rail).toHaveClass(/expanded/);
+  await expect(railToggle).toHaveAttribute("aria-expanded", "true");
+  await expect(page.locator("#fkb-rail-scroll")).toBeVisible();
+  await expect(page.getByTestId("step-node").first()).toBeVisible();
+  const railStepBox = await page.getByTestId("step-node").first().boundingBox();
+  expect(railStepBox!.height).toBeGreaterThanOrEqual(39.5);
+
+  await page.getByTestId("trigger-card").click();
+  await expect(page.getByTestId("trigger-editor")).toBeVisible();
+  await expect(page.locator(".fkb-hook-row").first()).toBeVisible();
+  const copyBox = await page.getByTestId("copy-webhook-url").first().boundingBox();
+  expect(copyBox!.width).toBeGreaterThanOrEqual(35.5);
+  expect(copyBox!.height).toBeGreaterThanOrEqual(35.5);
+
+  await page.getByTestId("drawer-tab-test").click();
+  const drawer = page.getByTestId("execution-drawer");
+  await expect(drawer).toHaveClass(/open/);
+  const maxDrawerHeight = 844 * 0.65 + 2;
+  expect((await drawer.boundingBox())!.height).toBeLessThanOrEqual(maxDrawerHeight);
+  const resizer = page.getByTestId("drawer-resizer");
+  const resizerBox = await resizer.boundingBox();
+  await page.mouse.move(resizerBox!.x + resizerBox!.width / 2, resizerBox!.y + resizerBox!.height / 2);
+  await page.mouse.down();
+  await page.mouse.move(resizerBox!.x + resizerBox!.width / 2, 10, { steps: 5 });
+  await page.mouse.up();
+  await expect
+    .poll(async () => (await drawer.boundingBox())?.height ?? 0)
+    .toBeLessThanOrEqual(maxDrawerHeight);
+  expect((await drawer.boundingBox())!.height).toBeLessThanOrEqual(maxDrawerHeight);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(
+    true
+  );
+});
+
+test("mobile add-step menu stays visible with a single step on a narrow screen", async ({
+  page,
+  request,
+}) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  const imported = await request.post("/api/workflows/import", {
+    data: {
+      name: "ui-mobile-add",
+      triggers: [{ type: "manual" }],
+      steps: [{ name: "echo", language: "bash", code: "echo add" }],
+    },
+  });
+  expect(imported.status()).toBe(200);
+  try {
+    await openBuilder(page, "ui-mobile-add");
+    await page.getByTestId("rail-toggle").click();
+    await expect(page.locator("#fkb-rail")).toHaveClass(/expanded/);
+    await page.getByTestId("add-step").click();
+    const menu = page.locator("#fkb-add-menu");
+    await expect(menu).toHaveClass(/open/);
+    await expect(page.getByTestId("add-step-node")).toBeVisible();
+
+    const bounds = await page.evaluate(() => {
+      const scroll = document.querySelector("#fkb-rail-scroll");
+      const menuEl = document.querySelector("#fkb-add-menu");
+      if (!scroll || !menuEl) return null;
+      const scrollRect = scroll.getBoundingClientRect();
+      const menuRect = menuEl.getBoundingClientRect();
+      return {
+        scrollTop: scrollRect.top,
+        scrollBottom: scrollRect.bottom,
+        menuTop: menuRect.top,
+        menuBottom: menuRect.bottom,
+      };
+    });
+    expect(bounds).not.toBeNull();
+    expect(bounds!.menuTop).toBeGreaterThanOrEqual(bounds!.scrollTop - 1);
+    expect(bounds!.menuBottom).toBeLessThanOrEqual(bounds!.scrollBottom + 1);
+
+    await page.getByTestId("add-step-node").click();
+    await expect(page.getByTestId("step-node")).toHaveCount(2);
+  } finally {
+    await request.delete("/api/workflows/ui-mobile-add");
+  }
+});

@@ -1,4 +1,5 @@
 import type { Trigger, WorkflowStepKind } from "../../sdk/types.ts";
+import { renameWorkflowWebhookTriggers } from "../webhooks.ts";
 import type { StoreDb } from "./db.ts";
 import {
   fromJson,
@@ -48,6 +49,17 @@ function metaFromRow(row: WorkflowRow): WorkflowMeta {
     source: row.source,
     updatedAt: row.updated_at,
   };
+}
+
+function renameVersionMeta(raw: string, oldName: string, newName: string): string {
+  const parsed = fromJson<unknown>(raw);
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return raw;
+  const source = parsed as Record<string, unknown>;
+  const meta: Record<string, unknown> = { ...source, workflow: newName };
+  if (Array.isArray(source.triggers)) {
+    meta.triggers = renameWorkflowWebhookTriggers(source.triggers as Trigger[], oldName, newName);
+  }
+  return toJson(meta);
 }
 
 export interface StepWriteInput {
@@ -442,6 +454,117 @@ export class WorkflowRepo {
         this.markWorkflowSeeded(workflow, true);
       } else {
         this.db.query("DELETE FROM workflow_seeded WHERE workflow = ?").run(workflow);
+      }
+    });
+  }
+
+  /**
+   * Rename a workflow and migrate all rows keyed by its ID in one transaction.
+   * Data Store rows use the workflow name as their namespace, so those move too.
+   */
+  renameWorkflow(oldName: string, newName: string, nextTriggers?: Trigger[]): void {
+    this.store.transaction(() => {
+      const existing = this.getWorkflowMeta(oldName);
+      if (!existing) throw new Error(`unknown workflow "${oldName}"`);
+      if (oldName === newName) throw new Error("new workflow name must differ from the current name");
+
+      const workflowConflict =
+        this.getWorkflowMeta(newName) ||
+        this.db
+          .query<{ workflow: string }, [string]>(
+            "SELECT workflow FROM workflow_steps WHERE workflow = ? LIMIT 1"
+          )
+          .get(newName) ||
+        this.db
+          .query<{ workflow: string }, [string]>(
+            "SELECT workflow FROM workflow_versions WHERE workflow = ? LIMIT 1"
+          )
+          .get(newName);
+      if (workflowConflict) throw new Error(`workflow "${newName}" already exists`);
+
+      const dataConflict =
+        this.db
+          .query<{ namespace: string }, [string]>(
+            "SELECT namespace FROM kv WHERE namespace = ? LIMIT 1"
+          )
+          .get(newName) ||
+        this.db
+          .query<{ name: string }, [string]>("SELECT name FROM data_stores WHERE name = ?")
+          .get(newName);
+      if (dataConflict) throw new Error(`data store "${newName}" already exists`);
+
+      const triggers =
+        nextTriggers ??
+        renameWorkflowWebhookTriggers(
+          existing.triggers.length > 0 ? existing.triggers : [{ type: "manual" }],
+          oldName,
+          newName
+        );
+      const now = nowIso();
+
+      this.db
+        .query("UPDATE workflows SET workflow = ?, triggers = ?, updated_at = ? WHERE workflow = ?")
+        .run(newName, toJson(triggers), now, oldName);
+      this.db.query("UPDATE workflow_steps SET workflow = ? WHERE workflow = ?").run(newName, oldName);
+
+      const seeded = this.db
+        .query<{ seeded_at: string; dismissed: number }, [string]>(
+          "SELECT seeded_at, dismissed FROM workflow_seeded WHERE workflow = ?"
+        )
+        .get(oldName);
+      this.db.query("DELETE FROM workflow_seeded WHERE workflow = ?").run(oldName);
+      this.db
+        .query(
+          `INSERT INTO workflow_seeded (workflow, seeded_at, dismissed) VALUES (?, ?, ?)
+           ON CONFLICT(workflow) DO UPDATE SET seeded_at = excluded.seeded_at, dismissed = excluded.dismissed`
+        )
+        .run(newName, seeded?.seeded_at ?? now, seeded?.dismissed ?? 0);
+      // Keep a dismissed marker for the old ID so a disk declarative file with
+      // the old name is not re-seeded on reload (same behavior as deleting it).
+      this.db
+        .query(
+          `INSERT INTO workflow_seeded (workflow, seeded_at, dismissed) VALUES (?, ?, 1)
+           ON CONFLICT(workflow) DO UPDATE SET dismissed = 1`
+        )
+        .run(oldName, now);
+
+      const versions = this.db
+        .query<{ version: number; meta: string }, [string]>(
+          "SELECT version, meta FROM workflow_versions WHERE workflow = ?"
+        )
+        .all(oldName);
+      const updateVersion = this.db.query(
+        "UPDATE workflow_versions SET workflow = ?, meta = ? WHERE workflow = ? AND version = ?"
+      );
+      for (const version of versions) {
+        updateVersion.run(
+          newName,
+          renameVersionMeta(version.meta, oldName, newName),
+          oldName,
+          version.version
+        );
+      }
+
+      this.db.query("UPDATE runs SET workflow = ? WHERE workflow = ?").run(newName, oldName);
+      this.db.query("UPDATE events SET workflow = ? WHERE workflow = ?").run(newName, oldName);
+      this.db
+        .query("UPDATE idempotency_keys SET workflow = ? WHERE workflow = ?")
+        .run(newName, oldName);
+      this.db.query("UPDATE suspensions SET workflow = ? WHERE workflow = ?").run(newName, oldName);
+
+      const movedKv = Number(
+        this.db.query("UPDATE kv SET namespace = ? WHERE namespace = ?").run(newName, oldName)
+          .changes
+      );
+      const dataStore = this.db
+        .query<{ name: string }, [string]>("SELECT name FROM data_stores WHERE name = ?")
+        .get(oldName);
+      if (dataStore) {
+        this.db.query("UPDATE data_stores SET name = ? WHERE name = ?").run(newName, oldName);
+      } else if (movedKv > 0) {
+        this.db
+          .query("INSERT OR IGNORE INTO data_stores (name, created_at) VALUES (?, ?)")
+          .run(newName, now);
       }
     });
   }

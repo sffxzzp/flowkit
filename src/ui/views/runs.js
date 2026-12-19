@@ -14,6 +14,8 @@ import {
   topbar,
   topbarTitle,
   view,
+  workflowDisplayName,
+  workflowLabelHtml,
 } from "../lib/dom.js";
 
 const STATUS_FILTERS = [
@@ -62,7 +64,11 @@ function runRowsHtml(runs) {
     .map(
       (run) => `<tr class="clickable" data-run="${h(run.id)}" data-testid="run-row" data-status="${h(run.status)}">
       <td data-label="${h(t("runs.colRun"))}"><span class="cell-main mono">${h(shortId(run.id))}</span><div class="cell-sub">${h(run.trigger)}</div></td>
-      <td data-label="${h(t("runs.colWorkflow"))}"><a class="workflow-link" href="#/workflows/${encodeURIComponent(run.workflow)}" data-run-workflow="${h(run.workflow)}">${h(run.workflow)}</a></td>
+      <td data-label="${h(t("runs.colWorkflow"))}"><a class="workflow-link" href="#/workflows/${encodeURIComponent(run.workflow)}" data-run-workflow="${h(run.workflow)}">${workflowLabelHtml(run.workflow)}</a>${
+        workflowDisplayName(run.workflow) !== run.workflow
+          ? `<div class="cell-sub" data-testid="run-workflow-id">${h(run.workflow)}</div>`
+          : ""
+      }</td>
       <td data-label="${h(t("runs.colStatus"))}">${statusBadge(run.status)}</td>
       <td data-label="${h(t("runs.colStarted"))}">${h(fmtTime(run.started_at))}</td>
       <td data-label="${h(t("runs.colDuration"))}">${h(fmtDuration(run.duration_ms))}</td>
@@ -144,7 +150,7 @@ export async function renderRuns(queryParams) {
             ${state.workflows
               .map(
                 (wf) =>
-                  `<option value="${h(wf.name)}"${state.runs.workflow === wf.name ? " selected" : ""}>${h(wf.name)}</option>`
+                  `<option value="${h(wf.name)}" title="${h(wf.name)}"${state.runs.workflow === wf.name ? " selected" : ""}>${h(workflowDisplayName(wf.name))}</option>`
               )
               .join("")}
           </select>
@@ -263,7 +269,11 @@ function startRunsAutoRefresh() {
 export async function renderRun(id) {
   clearRunLive();
   const previousRunId = state.runDetail?.run?.id ?? null;
-  const detail = await api(`/api/runs/${encodeURIComponent(id)}`);
+  const [detail, workflows] = await Promise.all([
+    api(`/api/runs/${encodeURIComponent(id)}`),
+    api("/api/workflows").catch(() => state.workflows || []),
+  ]);
+  state.workflows = Array.isArray(workflows) ? workflows : [];
   state.runDetail = detail;
   const run = detail.run;
   const steps = detail.steps || [];
@@ -282,12 +292,15 @@ export async function renderRun(id) {
   }
   const active = run.status === "running" || run.status === "queued" || run.status === "suspended";
   const workflowHref = "#/workflows/" + encodeURIComponent(run.workflow);
+  const workflowLabel = workflowDisplayName(run.workflow);
+  const showWorkflowId = workflowLabel !== run.workflow;
 
   topbar.innerHTML = `
     <div class="topbar-title">
       <div class="crumbs"><a href="#/runs">${h(t("runs.backToRuns"))}</a><span class="sep">/</span><span class="mono">${h(shortId(run.id))}</span></div>
       <div style="display:flex;align-items:center;gap:8px;min-width:0">
-        <h1><a class="workflow-link" href="${workflowHref}" data-testid="run-workflow-link">${h(run.workflow)}</a></h1>
+        <h1><a class="workflow-link" href="${workflowHref}" data-testid="run-workflow-link" title="${h(run.workflow)}">${h(workflowLabel)}</a></h1>
+        ${showWorkflowId ? `<span class="mono-sm" data-testid="run-workflow-id" title="${h(run.workflow)}">${h(run.workflow)}</span>` : ""}
         ${statusBadge(run.status)}
       </div>
     </div>
