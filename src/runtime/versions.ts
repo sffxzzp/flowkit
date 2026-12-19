@@ -129,8 +129,10 @@ function buildDiff(
   const liveMeta = metaSnapshot(workflow);
   const meta: WorkflowDiff["meta"] = [];
   for (const field of META_FIELDS) {
-    const before = snapshot.meta[field] ?? null;
-    const next = liveMeta[field] ?? null;
+    const rawBefore = snapshot.meta[field] ?? null;
+    const rawNext = liveMeta[field] ?? null;
+    const before = field === "retries" ? rawBefore ?? 0 : rawBefore;
+    const next = field === "retries" ? rawNext ?? 0 : rawNext;
     if (JSON.stringify(before) !== JSON.stringify(next)) {
       meta.push({ field, before, after: next });
     }

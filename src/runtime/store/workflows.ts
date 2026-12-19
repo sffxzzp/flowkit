@@ -701,9 +701,12 @@ export class WorkflowRepo {
     const raw = fromJson<Partial<WorkflowMeta>>(row.meta);
     const meta: WorkflowMeta = {
       workflow: raw?.workflow ?? row.workflow,
+      displayName: raw?.displayName ?? null,
+      category: raw?.category ?? null,
       description: raw?.description ?? null,
       triggers: raw?.triggers ?? [],
       timeoutMs: raw?.timeoutMs ?? null,
+      retries: raw?.retries ?? null,
       concurrency: raw?.concurrency ?? null,
       maxQueue: raw?.maxQueue ?? null,
       syncResponse: raw?.syncResponse ?? null,

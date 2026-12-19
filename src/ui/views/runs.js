@@ -168,7 +168,7 @@ export async function renderRuns(queryParams) {
           </div>
         </div>
         <div class="table-wrap">
-          <table class="rtable">
+          <table class="rtable runs-table">
             <thead><tr>
               <th>${h(t("runs.colRun"))}</th>
               <th>${h(t("runs.colWorkflow"))}</th>

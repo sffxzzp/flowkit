@@ -25,7 +25,7 @@ export async function renderStores() {
   view.innerHTML = `
     <div class="card">
       <div class="table-wrap">
-        <table class="rtable">
+        <table class="rtable stores-table">
           <thead><tr>
             <th>${h(t("stores.colName"))}</th>
             <th>${h(t("stores.colRecords"))}</th>

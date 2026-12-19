@@ -74,7 +74,7 @@ export async function renderEvents() {
         <span class="meta-line">${h(t("events.total", { count: data.total ?? 0 }))}</span>
       </div>
       <div class="table-wrap">
-        <table class="rtable">
+        <table class="rtable events-table">
           <thead><tr>
             <th>${h(t("events.colTime"))}</th>
             <th>${h(t("events.colWorkflow"))}</th>

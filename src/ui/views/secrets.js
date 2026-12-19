@@ -24,7 +24,7 @@ export async function renderSecrets() {
       <div class="banner info">${h(t("secrets.banner"))}</div>
       <div class="card">
         <div class="table-wrap">
-          <table class="rtable">
+          <table class="rtable secrets-table">
             <thead><tr>
               <th>${h(t("secrets.colName"))}</th>
               <th>${h(t("secrets.colType"))}</th>

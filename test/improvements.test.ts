@@ -1170,5 +1170,66 @@ test("renameWorkflow does not resurrect disk-seeded declarative workflows", asyn
   }
 });
 
+test("snapshot diff treats retries null and 0 as equal and preserves retries in versions", async () => {
+  const name = "snap-retries-diff";
+  try {
+    const imp = await call("/api/workflows/import", {
+      method: "POST",
+      body: JSON.stringify({
+        name,
+        triggers: [{ type: "manual" }],
+        steps: [{ name: "step_1", language: "bash", code: "echo ok" }],
+      }),
+    });
+    assert.equal(imp.status, 200);
+
+    // Explicitly set retries: 2, snapshot it, and verify diff is clean immediately.
+    const setTwo = await call(`/api/workflows/${name}`, {
+      method: "PATCH",
+      body: JSON.stringify({ retries: 2, displayName: "快照测试", category: "ops" }),
+    });
+    assert.equal(setTwo.status, 200);
+    const snap1 = await call(`/api/workflows/${name}/versions`, {
+      method: "POST",
+      body: JSON.stringify({ note: "v1" }),
+    });
+    assert.equal(snap1.status, 200);
+    const diff1 = await call(`/api/workflows/${name}/diff`);
+    assert.equal(diff1.status, 200);
+    assert.equal(diff1.body.changed, false);
+    assert.deepEqual(diff1.body.meta, []);
+
+    const v1 = runtime.store.getVersion(name, snap1.body.version);
+    assert.equal(v1?.meta.retries, 2);
+    assert.equal(v1?.meta.displayName, "快照测试");
+    assert.equal(v1?.meta.category, "ops");
+
+    // Simulate a legacy snapshot with retries: null compared against live retries: 0.
+    await call(`/api/workflows/${name}`, {
+      method: "PATCH",
+      body: JSON.stringify({ retries: 0 }),
+    });
+    const rawMeta = JSON.parse(
+      runtime.store.db
+        .query<{ meta: string }, [string, number]>(
+          "SELECT meta FROM workflow_versions WHERE workflow = ? AND version = ?"
+        )
+        .get(name, snap1.body.version)!.meta
+    );
+    rawMeta.retries = null;
+    runtime.store.db
+      .query("UPDATE workflow_versions SET meta = ? WHERE workflow = ? AND version = ?")
+      .run(JSON.stringify(rawMeta), name, snap1.body.version);
+
+    const diff2 = await call(`/api/workflows/${name}/diff`);
+    assert.equal(diff2.status, 200);
+    assert.equal(diff2.body.changed, false);
+    assert.deepEqual(diff2.body.meta, []);
+  } finally {
+    await call(`/api/workflows/${name}`, { method: "DELETE" });
+  }
+});
+
+
 
 
