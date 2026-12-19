@@ -9,6 +9,8 @@ import {
   toast,
   topbarTitle,
   view,
+  workflowDisplayName,
+  workflowLabelHtml,
 } from "../lib/dom.js";
 
 const TRIGGERS = ["manual", "webhook", "cron", "poll", "event"];
@@ -37,7 +39,11 @@ export async function renderEvents() {
     .map(
       (event) => `<tr class="clickable" data-event="${h(event.id)}" data-testid="event-row">
       <td data-label="${h(t("events.colTime"))}">${h(fmtTime(event.at))}</td>
-      <td data-label="${h(t("events.colWorkflow"))}"><a class="workflow-link" href="#/workflows/${encodeURIComponent(event.workflow)}">${h(event.workflow)}</a></td>
+      <td data-label="${h(t("events.colWorkflow"))}"><a class="workflow-link" href="#/workflows/${encodeURIComponent(event.workflow)}">${workflowLabelHtml(event.workflow)}</a>${
+        workflowDisplayName(event.workflow) !== event.workflow
+          ? `<div class="cell-sub" data-testid="event-workflow-id">${h(event.workflow)}</div>`
+          : ""
+      }</td>
       <td data-label="${h(t("events.colTrigger"))}"><span class="badge purple">${h(triggerLabel(event.trigger))}</span>${event.name ? ` <span class="tag">${h(event.name)}</span>` : ""}</td>
       <td data-label="${h(t("events.colMethod"))}">${h(event.method || "—")}</td>
       <td data-label="${h(t("events.colRun"))}">${event.runId ? `<a class="mono" href="#/runs/${encodeURIComponent(event.runId)}">${h(shortId(event.runId))}</a>` : `<span class="badge gray">${h(t("events.dropped"))}</span>`}</td>
@@ -53,7 +59,7 @@ export async function renderEvents() {
           ${state.workflows
             .map(
               (wf) =>
-                `<option value="${h(wf.name)}"${state.events.workflow === wf.name ? " selected" : ""}>${h(wf.name)}</option>`
+                `<option value="${h(wf.name)}" title="${h(wf.name)}"${state.events.workflow === wf.name ? " selected" : ""}>${h(workflowDisplayName(wf.name))}</option>`
             )
             .join("")}
         </select>
@@ -123,10 +129,12 @@ async function openEvent(id) {
   try {
     const event = await api(`/api/events/${encodeURIComponent(id)}`);
     const payloadText = JSON.stringify(event.payload ?? null, null, 2);
+    const workflowLabel = workflowDisplayName(event.workflow);
+    const showWorkflowId = workflowLabel !== event.workflow;
     const result = await openDialog(
       t("events.detailTitle", { id: event.id }),
       `<dl class="dl">
-        <dt>${h(t("events.workflow"))}</dt><dd><a class="workflow-link" href="#/workflows/${encodeURIComponent(event.workflow)}">${h(event.workflow)}</a></dd>
+        <dt>${h(t("events.workflow"))}</dt><dd><a class="workflow-link" href="#/workflows/${encodeURIComponent(event.workflow)}" data-testid="event-detail-workflow" title="${h(event.workflow)}">${h(workflowLabel)}</a>${showWorkflowId ? ` <span class="mono-sm" data-testid="event-detail-workflow-id" title="${h(event.workflow)}">${h(event.workflow)}</span>` : ""}</dd>
         <dt>${h(t("events.trigger"))}</dt><dd>${h(triggerLabel(event.trigger))}${event.name ? ` · <span class="tag">${h(event.name)}</span>` : ""}</dd>
         <dt>${h(t("events.time"))}</dt><dd>${h(fmtTime(event.at))}</dd>
         <dt>${h(t("events.method"))}</dt><dd>${h(event.method || "—")}</dd>

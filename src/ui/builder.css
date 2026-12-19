@@ -546,6 +546,35 @@ body.fkb-body-lock { overflow: hidden !important; }
   background: var(--bg-sidebar, #0d0e12);
   border-right: 1px solid var(--border-subtle, rgba(255,255,255,.07));
 }
+.fkb-rail-toggle {
+  display: none;
+  flex: none;
+  width: 100%;
+  min-height: 44px;
+  padding: 8px 12px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  border: 0;
+  background: var(--bg-surface, #12131a);
+  color: var(--text-primary, #f4f4f8);
+  font-size: 12.5px;
+  font-weight: 650;
+  text-align: left;
+  cursor: pointer;
+}
+.fkb-rail-toggle-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+.fkb-rail-toggle-chevron {
+  flex: none;
+  color: var(--text-muted, #6c6d82);
+  transition: transform .18s;
+}
+.fkb-rail.expanded .fkb-rail-toggle-chevron { transform: rotate(180deg); }
 .fkb-rail-scroll {
   display: flex;
   flex-direction: column;
@@ -2383,30 +2412,68 @@ body.fkb-body-lock { overflow: hidden !important; }
   .fkb-top-right { gap: 6px; }
 }
 @media (max-width: 900px) {
-  .fkb-shell { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); }
+  body.is-builder #app { height: 100dvh; min-height: 0; grid-template-rows: auto minmax(0, 1fr); align-content: stretch; }
+  body.is-builder .main { min-height: 0; height: auto; overflow: hidden; }
+  body.is-builder #view.content.is-builder { display: flex; flex-direction: column; height: auto !important; min-height: 0 !important; flex: 1 1 auto; }
+  body.is-builder #view.content.is-builder > .fkb-shell { flex: 1 1 auto; height: auto; min-height: 0; }
+  .fkb-shell { flex-direction: column; }
+  .fkb-topbar-host { padding: 0 10px; }
   .fkb-top-right .fkb-btn:not(.primary) { padding: 0 8px; }
   .fkb-wf-name { max-width: 34vw; }
   .fkb-versions { width: 100%; }
   .fkb-rail {
-    max-height: 34vh;
+    max-height: none;
     border-right: 0;
     border-bottom: 1px solid var(--border-subtle);
-    width: 190px;
-    flex-basis: 190px;
+    width: 100%;
+    flex: 0 0 auto;
+    overflow: visible;
   }
+  .fkb-rail-toggle { display: flex; }
+  .fkb-rail:not(.expanded) > .fkb-rail-scroll,
+  .fkb-rail:not(.expanded) > .fkb-rail-foot { display: none; }
+  .fkb-rail.expanded { max-height: 50vh; overflow: hidden; }
+  .fkb-rail.expanded > .fkb-rail-scroll { display: flex; max-height: calc(50vh - 44px); overflow-y: auto; }
+  .fkb-rail.expanded > .fkb-rail-foot { display: flex; }
+  .fkb-add-menu { top: auto; bottom: calc(100% + 6px); }
   .fkb-switch-label { display: none; }
   .fkb-switch { padding: 0 5px; }
   .fkb-topbar { gap: 6px; }
   .fkb-test-grid, .fkb-diff-code { grid-template-columns: 1fr; }
   .fkb-step-name-input { width: 112px; }
-  .fkb-hook-row { display: none; }
+  .fkb-btn, .fkb-btn.sm, .fkb-btn.xs { height: 36px; min-height: 36px; }
+  .fkb-icon-btn, .fkb-icon-btn.sm { width: 36px; height: 36px; }
+  .fkb-select { height: 36px !important; }
+  .fkb-step-name-input { height: 36px !important; }
+  .fkb-hook-copy { width: 36px; height: 36px; }
+  .fkb-rail-step { min-height: 40px; }
+  .fkb-drawer { flex-basis: 44px; height: 44px; }
+  .fkb-drawer-bar { flex-basis: 44px; height: 44px; }
+  .fkb-drawer-tab { height: 36px; }
+  .fkb-drawer.open {
+    height: min(var(--fkb-drawer-h, 240px), 65vh);
+    flex-basis: min(var(--fkb-drawer-h, 240px), 65vh);
+    max-height: 65vh;
+  }
 }
-@media (max-width: 720px) {
-  .fkb-rail { width: 160px; flex-basis: 160px; }
-  .fkb-wf-name { max-width: 90px; font-size: 13px; }
-  .fkb-version-pill { padding: 0 7px; font-size: 10.5px; }
+@media (max-width: 760px) {
+  .topbar.fkb-topbar-host {
+    height: auto;
+    min-height: 56px;
+    max-height: none;
+    flex-wrap: wrap;
+    padding: 6px 8px;
+  }
+  .fkb-topbar { flex-wrap: wrap; height: auto; gap: 6px; }
+  .fkb-top-left { flex: 1 1 100%; width: 100%; gap: 6px; }
+  .fkb-top-right { flex: 1 1 100%; width: 100%; justify-content: flex-end; gap: 4px; }
+  .fkb-crumb { height: 36px; }
+  .fkb-switch, .fkb-version-pill { height: 36px; }
+  .fkb-wf-name { max-width: 34vw; font-size: 14px; }
   .fkb-step-name { font-size: 11.5px; }
-  .fkb-lang-select { display: none; }
+  .fkb-version-pill { padding: 0 7px; font-size: 10.5px; }
+  .fkb-step-header { padding: 8px 10px; gap: 7px; }
+  .fkb-drawer-bar-summary { display: none; }
 }
 @media (prefers-reduced-motion: reduce) {
   .fkb-rail-step, .fkb-drawer, .fkb-versions, .fkb-backdrop, .fkb-btn, .fkb-status-dot::after {

@@ -418,17 +418,30 @@ export function assertNoRouteConflicts(
   workflowName: string,
   triggers: Trigger[]
 ): void {
-  const seen = new Map<string, string>();
+  const occupied = new Map<string, string>();
   for (const workflow of runtime.workflows) {
-    const candidate = workflow.name === workflowName ? triggers : workflow.triggers;
-    for (const trigger of candidate) {
+    if (workflow.name === workflowName) continue;
+    for (const trigger of workflow.triggers) {
       const base = webhookBase(trigger);
       if (!base) continue;
-      const existing = seen.get(base);
+      const existing = occupied.get(base);
       if (existing && existing !== workflow.name) {
         throw new Error(`webhook path ${base} is already used by workflow "${existing}"`);
       }
-      seen.set(base, workflow.name);
+      occupied.set(base, workflow.name);
+    }
+  }
+  const local = new Set<string>();
+  for (const trigger of triggers) {
+    const base = webhookBase(trigger);
+    if (!base) continue;
+    if (local.has(base)) {
+      throw new Error(`webhook path ${base} is used more than once in workflow "${workflowName}"`);
+    }
+    local.add(base);
+    const existing = occupied.get(base);
+    if (existing && existing !== workflowName) {
+      throw new Error(`webhook path ${base} is already used by workflow "${existing}"`);
     }
   }
 }

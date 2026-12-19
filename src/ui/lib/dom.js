@@ -1,3 +1,4 @@
+import { state } from "./api.js";
 import { fmtTime, statusLabel, t } from "./i18n.js";
 
 export { t, fmtTime, statusLabel };
@@ -18,6 +19,20 @@ export function h(value) {
     '"': "&quot;",
     "'": "&#39;",
   }[c]));
+}
+
+export function workflowDisplayName(id) {
+  const name = String(id ?? "");
+  const workflow = (state.workflows || []).find((candidate) => candidate?.name === name);
+  const display = workflow?.displayName;
+  return typeof display === "string" && display.trim() ? display : name;
+}
+
+export function workflowLabelHtml(id) {
+  const raw = String(id ?? "");
+  const label = workflowDisplayName(raw);
+  const title = label !== raw ? ` title="${h(raw)}"` : "";
+  return `<span class="workflow-label"${title}>${h(label)}</span>`;
 }
 
 export function fmtDuration(ms) {

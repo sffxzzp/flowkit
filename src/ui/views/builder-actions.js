@@ -12,9 +12,13 @@ function openWorkflowSettingsDialog() {
   if (!builder.ui?.workflow || !isEditable()) return;
   const ui = builder.ui;
   const wf = ui.workflow;
+  let renamedTo = "";
   void openDialog(
     t("builder.workflowSettingsTitle"),
     `<div class="fkb-dialog-form">
+      <div class="field"><label for="fkb-ws-name">${h(t("builder.settingsWorkflowId"))}</label>
+        <input id="fkb-ws-name" class="fkb-input" data-testid="settings-workflow-name" type="text" value="${h(wf.name)}" autocomplete="off" spellcheck="false" />
+        <div class="fkb-dialog-hint" data-testid="settings-rename-hint">${h(t("builder.settingsRenameHint"))}</div></div>
       <div class="field"><label for="fkb-ws-displayname">${h(t("builder.settingsDisplayName"))}</label>
         <input id="fkb-ws-displayname" class="fkb-input" data-testid="settings-display-name" type="text" value="${h(wf.displayName || "")}" placeholder="${h(wf.name)}" /></div>
       <div class="field"><label for="fkb-ws-category">${h(t("builder.settingsCategory"))}</label>
@@ -52,6 +56,13 @@ function openWorkflowSettingsDialog() {
         testid: "workflow-settings-save",
         onClick: async () => {
           if (!isCurrentUi(ui, wf.name)) return false;
+          const targetName = ($("#fkb-ws-name")?.value ?? "").trim();
+          if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(targetName)) {
+            toast(t("builder.invalidWorkflowId"), "err");
+            $("#fkb-ws-name")?.focus();
+            return false;
+          }
+          const shouldRename = targetName !== wf.name;
           const updated = await api(`/api/workflows/${encodeURIComponent(wf.name)}`, "PATCH", {
             displayName: ($("#fkb-ws-displayname")?.value ?? "").trim() || null,
             category: ($("#fkb-ws-category")?.value ?? "").trim() || null,
@@ -63,6 +74,20 @@ function openWorkflowSettingsDialog() {
             syncResponse: Boolean($("#fkb-ws-sync")?.checked),
           });
           if (!isCurrentUi(ui, wf.name)) return false;
+          if (shouldRename) {
+            try {
+              await api(`/api/workflows/${encodeURIComponent(wf.name)}/rename`, "POST", {
+                newName: targetName,
+              });
+            } catch (err) {
+              if (isCurrentUi(ui, wf.name) && updated) applyWorkflowView(updated);
+              throw err;
+            }
+            if (!isCurrentUi(ui, wf.name)) return false;
+            clearWorkflowDrafts(wf.name);
+            renamedTo = targetName;
+            return true;
+          }
           if (!applyWorkflowView(updated)) {
             await refreshWorkflow({ rerenderMain: false });
             if (!isCurrentUi(ui, wf.name)) return false;
@@ -73,7 +98,13 @@ function openWorkflowSettingsDialog() {
     ],
     { testid: "workflow-settings-dialog" }
   ).then(async (result) => {
-    if (result !== "save" || !isCurrentUi(ui, wf.name)) return;
+    if (result !== "save") return;
+    if (renamedTo) {
+      toast(t("builder.renamedWorkflow"), "ok");
+      location.hash = `#/workflows/${encodeURIComponent(renamedTo)}`;
+      return;
+    }
+    if (!isCurrentUi(ui, wf.name)) return;
     syncDirtyFlag();
     toast(t("builder.settingsSaved"), "ok");
     renderTopbar();

@@ -37,3 +37,26 @@ export function webhookBase(trigger: Trigger): string | null {
 export function webhookPath(trigger: Trigger): string | null {
   return webhookBase(trigger);
 }
+
+function renameWebhookPath(path: string, oldName: string, newName: string): string {
+  const absolute = path.startsWith("/");
+  const normalized = absolute ? path : `/hooks/${path}`;
+  const oldPrefix = `/hooks/${oldName}`;
+  if (normalized !== oldPrefix && !normalized.startsWith(`${oldPrefix}/`)) return path;
+  const renamed = `/hooks/${newName}${normalized.slice(oldPrefix.length)}`;
+  return absolute ? renamed : renamed.slice("/hooks/".length);
+}
+
+/** Rewrite the default webhook paths (`/hooks/<old>` and its subpaths) for a workflow rename. */
+export function renameWorkflowWebhookTriggers(
+  triggers: Trigger[],
+  oldName: string,
+  newName: string
+): Trigger[] {
+  return triggers.map((trigger) => {
+    if (!trigger || typeof trigger !== "object" || trigger.type !== "webhook") return trigger;
+    if (typeof trigger.path !== "string") return trigger;
+    const nextPath = renameWebhookPath(trigger.path, oldName, newName);
+    return nextPath === trigger.path ? trigger : { ...trigger, path: nextPath };
+  });
+}
