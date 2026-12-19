@@ -657,6 +657,14 @@ test("renames a workflow from settings, clears drafts, and navigates to the new 
     data: { displayName: "改名演示" },
   });
   expect(patched.status()).toBe(200);
+  const taken = await request.post("/api/workflows/import", {
+    data: {
+      name: "ui-rename-taken",
+      triggers: [{ type: "manual" }],
+      steps: [{ name: "one", language: "bash", code: "echo taken" }],
+    },
+  });
+  expect(taken.status()).toBe(200);
   try {
     await openBuilder(page, "ui-rename-src");
     const marker = "// draft cleared on rename";
@@ -672,6 +680,20 @@ test("renames a workflow from settings, clears drafts, and navigates to the new 
     await expect(nameInput).toHaveValue("ui-rename-src");
     await expect(page.getByTestId("settings-rename-hint")).toContainText("/hooks/<old>");
     await expect(page.getByTestId("settings-rename-hint")).toContainText("Data Store");
+
+    // A conflicting ID still persists the other metadata fields and keeps the dialog open.
+    await nameInput.fill("ui-rename-taken");
+    await page.getByTestId("settings-display-name").fill("冲突保存演示");
+    await page.locator("#fkb-ws-description").fill("partial save description");
+    await page.getByTestId("workflow-settings-save").click();
+    await expect(page.locator("#toast")).toContainText("already exists");
+    await expect(dialog).toBeVisible();
+    await expect(page).toHaveURL(/#\/workflows\/ui-rename-src$/);
+    const partialRes = await request.get("/api/workflows/ui-rename-src");
+    expect(partialRes.status()).toBe(200);
+    const partial = (await partialRes.json()) as { displayName?: string; description?: string };
+    expect(partial.displayName).toBe("冲突保存演示");
+    expect(partial.description).toBe("partial save description");
 
     await nameInput.fill("ui-rename-final");
     await page.getByTestId("settings-display-name").fill("改名后的工作流");
@@ -700,6 +722,7 @@ test("renames a workflow from settings, clears drafts, and navigates to the new 
   } finally {
     await request.delete("/api/workflows/ui-rename-final");
     await request.delete("/api/workflows/ui-rename-src");
+    await request.delete("/api/workflows/ui-rename-taken");
   }
 });
 
@@ -869,4 +892,50 @@ test("mobile layout keeps tools, scrollable filters, collapsible rail, and cappe
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(
     true
   );
+});
+
+test("mobile add-step menu stays visible with a single step on a narrow screen", async ({
+  page,
+  request,
+}) => {
+  await page.setViewportSize({ width: 320, height: 640 });
+  const imported = await request.post("/api/workflows/import", {
+    data: {
+      name: "ui-mobile-add",
+      triggers: [{ type: "manual" }],
+      steps: [{ name: "echo", language: "bash", code: "echo add" }],
+    },
+  });
+  expect(imported.status()).toBe(200);
+  try {
+    await openBuilder(page, "ui-mobile-add");
+    await page.getByTestId("rail-toggle").click();
+    await expect(page.locator("#fkb-rail")).toHaveClass(/expanded/);
+    await page.getByTestId("add-step").click();
+    const menu = page.locator("#fkb-add-menu");
+    await expect(menu).toHaveClass(/open/);
+    await expect(page.getByTestId("add-step-node")).toBeVisible();
+
+    const bounds = await page.evaluate(() => {
+      const scroll = document.querySelector("#fkb-rail-scroll");
+      const menuEl = document.querySelector("#fkb-add-menu");
+      if (!scroll || !menuEl) return null;
+      const scrollRect = scroll.getBoundingClientRect();
+      const menuRect = menuEl.getBoundingClientRect();
+      return {
+        scrollTop: scrollRect.top,
+        scrollBottom: scrollRect.bottom,
+        menuTop: menuRect.top,
+        menuBottom: menuRect.bottom,
+      };
+    });
+    expect(bounds).not.toBeNull();
+    expect(bounds!.menuTop).toBeGreaterThanOrEqual(bounds!.scrollTop - 1);
+    expect(bounds!.menuBottom).toBeLessThanOrEqual(bounds!.scrollBottom + 1);
+
+    await page.getByTestId("add-step-node").click();
+    await expect(page.getByTestId("step-node")).toHaveCount(2);
+  } finally {
+    await request.delete("/api/workflows/ui-mobile-add");
+  }
 });

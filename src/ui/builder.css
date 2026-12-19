@@ -2435,7 +2435,15 @@ body.fkb-body-lock { overflow: hidden !important; }
   .fkb-rail.expanded { max-height: 50vh; overflow: hidden; }
   .fkb-rail.expanded > .fkb-rail-scroll { display: flex; max-height: calc(50vh - 44px); overflow-y: auto; }
   .fkb-rail.expanded > .fkb-rail-foot { display: flex; }
-  .fkb-add-menu { top: auto; bottom: calc(100% + 6px); }
+  .fkb-add-menu {
+    position: static;
+    inset: auto;
+    width: 100%;
+    min-width: 0;
+    max-height: none;
+    overflow: visible;
+    margin-top: 6px;
+  }
   .fkb-switch-label { display: none; }
   .fkb-switch { padding: 0 5px; }
   .fkb-topbar { gap: 6px; }

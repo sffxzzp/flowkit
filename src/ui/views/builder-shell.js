@@ -616,6 +616,9 @@ function bindRail() {
     builder.ui.addMenuOpen = !builder.ui.addMenuOpen;
     addMenu?.classList.toggle("open", builder.ui.addMenuOpen);
     addBtn.setAttribute("aria-expanded", String(builder.ui.addMenuOpen));
+    if (builder.ui.addMenuOpen) {
+      addMenu?.scrollIntoView({ block: "nearest", inline: "nearest" });
+    }
   });
   addMenu?.addEventListener("click", (event) => {
     const item = event.target.closest("[data-add-kind]");
