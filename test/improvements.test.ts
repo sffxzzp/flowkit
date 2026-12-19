@@ -1273,19 +1273,17 @@ test("delete snapshot removes versions and resets activeVersion safely", async (
     assert.equal(delV1.body.activeVersion, 3);
     assert.equal(delV1.body.view.versionCount, 2);
 
-    // Deleting the active snapshot falls back to the latest remaining version (v2).
+    // Deleting the active snapshot is rejected with 409 Conflict.
     const delV3 = await call(`/api/workflows/${name}/versions/3`, { method: "DELETE" });
-    assert.equal(delV3.status, 200);
-    assert.equal(delV3.body.activeVersion, 2);
-    assert.equal(delV3.body.view.activeVersion, 2);
-    assert.equal(delV3.body.view.versionCount, 1);
+    assert.equal(delV3.status, 409);
+    assert.match(delV3.body.error, /cannot delete active snapshot/i);
 
-    // Deleting the last snapshot clears activeVersion to null.
+    // Deleting another non-active snapshot (v2) succeeds and keeps v3 active.
     const delV2 = await call(`/api/workflows/${name}/versions/2`, { method: "DELETE" });
     assert.equal(delV2.status, 200);
-    assert.equal(delV2.body.activeVersion, null);
-    assert.equal(delV2.body.view.activeVersion, null);
-    assert.equal(delV2.body.view.versionCount, 0);
+    assert.equal(delV2.body.activeVersion, 3);
+    assert.equal(delV2.body.view.activeVersion, 3);
+    assert.equal(delV2.body.view.versionCount, 1);
   } finally {
     await call(`/api/workflows/${name}`, { method: "DELETE" });
   }

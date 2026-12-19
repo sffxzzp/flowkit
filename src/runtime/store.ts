@@ -319,7 +319,7 @@ export class Store {
   deleteVersion(
     workflow: string,
     version: number
-  ): { deleted: boolean; activeVersion: number | null } {
+  ): { deleted: boolean; active: boolean; activeVersion: number | null } {
     return this.workflows.deleteVersion(workflow, version);
   }
 

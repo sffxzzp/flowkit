@@ -196,6 +196,7 @@ test("saves snapshots v1/v2, shows a diff, and rolls back with an automatic back
   await expect.poll(() => editorValue(page)).not.toContain("live edit before rollback");
   await expect.poll(() => editorValue(page)).toContain("echoed");
 
+  await expect(page.getByTestId("delete-version-1")).toBeDisabled();
   await page.getByTestId("delete-version-3").click();
   const deleteConfirm = page.getByTestId("confirm-dialog");
   await expect(deleteConfirm).toBeVisible();

@@ -260,6 +260,9 @@ export function deleteSnapshot(
   const workflow = findWorkflow(runtime, name);
   assertDeclarative(workflow);
   const result = runtime.store.deleteVersion(name, version);
+  if (result.active) {
+    throw new VersionError(409, `cannot delete active snapshot v${version}`);
+  }
   if (!result.deleted) {
     throw new VersionError(404, `version ${version} of "${name}" not found`);
   }

@@ -192,12 +192,7 @@ function renderVersionsDrawer() {
     button.addEventListener("click", () => void rollbackTo(Number(button.dataset.rollbackVersion)));
   });
   drawer.querySelectorAll("[data-delete-version]").forEach((button) => {
-    button.addEventListener("click", () =>
-      void deleteVersion(
-        Number(button.dataset.deleteVersion),
-        button.dataset.activeVersion === "true"
-      )
-    );
+    button.addEventListener("click", () => void deleteVersion(Number(button.dataset.deleteVersion)));
   });
 }
 
@@ -317,9 +312,9 @@ function versionRowHtml(version) {
         <button type="button" class="fkb-btn xs" data-rollback-version="${version.version}" data-testid="rollback-version-${version.version}">${h(
           t("versions.rollback")
         )}</button>
-        <button type="button" class="fkb-btn xs danger" data-delete-version="${version.version}" data-active-version="${isActive}" data-testid="delete-version-${version.version}">${h(
-          t("versions.delete")
-        )}</button>
+        <button type="button" class="fkb-btn xs danger" data-delete-version="${version.version}" data-testid="delete-version-${version.version}" ${
+          isActive ? `disabled title="${h(t("versions.cannotDeleteActive"))}"` : ""
+        }>${h(t("versions.delete"))}</button>
       </div>
     </div>
   </div>`;
@@ -374,14 +369,13 @@ async function rollbackTo(version) {
   }
 }
 
-async function deleteVersion(version, isActive) {
+async function deleteVersion(version) {
   if (!builder.ui?.workflow) return;
   const ui = builder.ui;
   const wf = ui.workflow;
-  const messageKey = isActive ? "versions.deleteActiveMessage" : "versions.deleteMessage";
   const ok = await confirmDialog(
     t("versions.deleteTitle", { version }),
-    t(messageKey, { name: wf.name, version }),
+    t("versions.deleteMessage", { name: wf.name, version }),
     t("versions.deleteConfirm"),
     { variant: "danger" }
   );
