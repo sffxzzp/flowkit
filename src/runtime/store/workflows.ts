@@ -726,4 +726,30 @@ export class WorkflowRepo {
       createdAt: row.created_at,
     };
   }
+
+  deleteVersion(
+    workflow: string,
+    version: number
+  ): { deleted: boolean; activeVersion: number | null } {
+    return this.store.transaction(() => {
+      const currentActive = this.getWorkflowMeta(workflow)?.activeVersion ?? null;
+      const result = this.db
+        .query("DELETE FROM workflow_versions WHERE workflow = ? AND version = ?")
+        .run(workflow, version);
+      if (Number(result.changes) === 0) {
+        return { deleted: false, activeVersion: currentActive };
+      }
+      if (currentActive === version) {
+        const latest = this.db
+          .query<{ latest: number | null }, [string]>(
+            "SELECT MAX(version) AS latest FROM workflow_versions WHERE workflow = ?"
+          )
+          .get(workflow);
+        const nextActive = latest?.latest ?? null;
+        this.setActiveVersion(workflow, nextActive);
+        return { deleted: true, activeVersion: nextActive };
+      }
+      return { deleted: true, activeVersion: currentActive };
+    });
+  }
 }

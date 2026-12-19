@@ -316,6 +316,13 @@ export class Store {
     return this.workflows.getVersion(workflow, version);
   }
 
+  deleteVersion(
+    workflow: string,
+    version: number
+  ): { deleted: boolean; activeVersion: number | null } {
+    return this.workflows.deleteVersion(workflow, version);
+  }
+
   /* ----------------------------------------------------------------- events */
 
   saveEvent(input: { event: Event; workflow: string; runId: string | null }): void {

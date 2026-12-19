@@ -250,3 +250,18 @@ export function rollbackWorkflow(
   }
   return { version, backupVersion };
 }
+
+/** Delete a stored snapshot without changing the live workflow steps. */
+export function deleteSnapshot(
+  runtime: Runtime,
+  name: string,
+  version: number
+): { version: number; activeVersion: number | null } {
+  const workflow = findWorkflow(runtime, name);
+  assertDeclarative(workflow);
+  const result = runtime.store.deleteVersion(name, version);
+  if (!result.deleted) {
+    throw new VersionError(404, `version ${version} of "${name}" not found`);
+  }
+  return { version, activeVersion: result.activeVersion };
+}

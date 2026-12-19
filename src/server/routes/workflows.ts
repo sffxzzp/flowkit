@@ -11,6 +11,7 @@ import { workflowsDir } from "../../runtime/paths.ts";
 import { renameWorkflowWebhookTriggers } from "../../runtime/webhooks.ts";
 import {
   createSnapshot,
+  deleteSnapshot,
   diffWorkflow,
   rollbackWorkflow,
   VersionError,
@@ -480,6 +481,31 @@ export function registerWorkflowRoutes(router: Router<RouteRequest>): void {
       versions: store.listVersions(name),
     });
   });
+
+  router.delete(
+    "/api/workflows/{name}/versions/{version}",
+    /^\/api\/workflows\/([^/]+)\/versions\/([^/]+)$/,
+    ({ res, ctx }, [name, rawVersion]) => {
+      const workflow = ctx.requireWorkflow(res, name);
+      if (!workflow) return;
+      const version = Number(rawVersion);
+      if (!Number.isInteger(version) || version < 1) {
+        sendJson(res, 400, { error: "version must be a positive integer" });
+        return;
+      }
+      try {
+        const result = deleteSnapshot(ctx.runtime, name, version);
+        sendJson(res, 200, {
+          ok: true,
+          version: result.version,
+          activeVersion: result.activeVersion,
+          view: ctx.describe(workflow),
+        });
+      } catch (err) {
+        sendJson(res, versionErrorStatus(err), { error: errorMessage(err) });
+      }
+    }
+  );
 
   router.get("/api/workflows/{name}/diff", /^\/api\/workflows\/([^/]+)\/diff$/, ({ res, url, ctx }, [name]) => {
     const workflow = ctx.requireWorkflow(res, name);

@@ -1230,6 +1230,68 @@ test("snapshot diff treats retries null and 0 as equal and preserves retries in 
   }
 });
 
+test("delete snapshot removes versions and resets activeVersion safely", async () => {
+  const name = "snap-delete-test";
+  try {
+    const imp = await call("/api/workflows/import", {
+      method: "POST",
+      body: JSON.stringify({
+        name,
+        triggers: [{ type: "manual" }],
+        steps: [{ name: "step_1", language: "bash", code: "echo v1" }],
+      }),
+    });
+    assert.equal(imp.status, 200);
+
+    const v1 = await call(`/api/workflows/${name}/versions`, {
+      method: "POST",
+      body: JSON.stringify({ note: "v1" }),
+    });
+    assert.equal(v1.status, 200);
+    const v2 = await call(`/api/workflows/${name}/versions`, {
+      method: "POST",
+      body: JSON.stringify({ note: "v2" }),
+    });
+    assert.equal(v2.status, 200);
+    const v3 = await call(`/api/workflows/${name}/versions`, {
+      method: "POST",
+      body: JSON.stringify({ note: "v3" }),
+    });
+    assert.equal(v3.status, 200);
+
+    // Invalid and missing version errors.
+    const bad = await call(`/api/workflows/${name}/versions/abc`, { method: "DELETE" });
+    assert.equal(bad.status, 400);
+    const zero = await call(`/api/workflows/${name}/versions/0`, { method: "DELETE" });
+    assert.equal(zero.status, 400);
+    const missing = await call(`/api/workflows/${name}/versions/99`, { method: "DELETE" });
+    assert.equal(missing.status, 404);
+
+    // Deleting a non-active snapshot keeps activeVersion unchanged.
+    const delV1 = await call(`/api/workflows/${name}/versions/1`, { method: "DELETE" });
+    assert.equal(delV1.status, 200);
+    assert.equal(delV1.body.activeVersion, 3);
+    assert.equal(delV1.body.view.versionCount, 2);
+
+    // Deleting the active snapshot falls back to the latest remaining version (v2).
+    const delV3 = await call(`/api/workflows/${name}/versions/3`, { method: "DELETE" });
+    assert.equal(delV3.status, 200);
+    assert.equal(delV3.body.activeVersion, 2);
+    assert.equal(delV3.body.view.activeVersion, 2);
+    assert.equal(delV3.body.view.versionCount, 1);
+
+    // Deleting the last snapshot clears activeVersion to null.
+    const delV2 = await call(`/api/workflows/${name}/versions/2`, { method: "DELETE" });
+    assert.equal(delV2.status, 200);
+    assert.equal(delV2.body.activeVersion, null);
+    assert.equal(delV2.body.view.activeVersion, null);
+    assert.equal(delV2.body.view.versionCount, 0);
+  } finally {
+    await call(`/api/workflows/${name}`, { method: "DELETE" });
+  }
+});
+
+
 
 
 

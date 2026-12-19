@@ -196,6 +196,14 @@ test("saves snapshots v1/v2, shows a diff, and rolls back with an automatic back
   await expect.poll(() => editorValue(page)).not.toContain("live edit before rollback");
   await expect.poll(() => editorValue(page)).toContain("echoed");
 
+  await page.getByTestId("delete-version-3").click();
+  const deleteConfirm = page.getByTestId("confirm-dialog");
+  await expect(deleteConfirm).toBeVisible();
+  await deleteConfirm.locator("#dlg-foot button.danger").click();
+  await expect(page.locator("#toast")).toContainText("Snapshot v3 deleted");
+  await expect(page.locator('[data-testid="version-row"][data-version="3"]')).toHaveCount(0);
+  await expect(page.getByTestId("version-row")).toHaveCount(2);
+
   await page.getByTestId("close-versions").click();
   await expect(page.getByTestId("versions-drawer")).not.toHaveClass(/open/);
 });
