@@ -1,0 +1,16 @@
+node_modules
+.data
+data
+.git
+.gitignore
+.github
+.env
+*.log
+npm-debug.log*
+test
+test-results
+playwright-report
+README.md
+fly.toml
+docker-compose.yml
+src/ui/editor-src.js

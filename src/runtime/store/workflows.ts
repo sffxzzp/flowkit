@@ -1,0 +1,603 @@
+import type { Trigger, WorkflowStepKind } from "../../sdk/types.ts";
+import type { StoreDb } from "./db.ts";
+import {
+  fromJson,
+  nowIso,
+  toJson,
+  type StoredStep,
+  type WorkflowMeta,
+  type WorkflowStepRow,
+  type WorkflowVersion,
+  type WorkflowVersionSummary,
+} from "./types.ts";
+
+interface WorkflowRow {
+  workflow: string;
+  display_name: string | null;
+  category: string | null;
+  description: string | null;
+  triggers: string;
+  timeout_ms: number | null;
+  retries: number | null;
+  concurrency: number | null;
+  max_queue: number | null;
+  sync_response: number | null;
+  enabled: number;
+  deployed_version: number | null;
+  source: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+function metaFromRow(row: WorkflowRow): WorkflowMeta {
+  const parsed = fromJson<Trigger[]>(row.triggers);
+  return {
+    workflow: row.workflow,
+    displayName: row.display_name ?? null,
+    category: row.category ?? null,
+    description: row.description,
+    // Empty triggers means "no override" for code-first workflows.
+    triggers: parsed ?? [],
+    timeoutMs: row.timeout_ms,
+    retries: row.retries ?? null,
+    concurrency: row.concurrency,
+    maxQueue: row.max_queue,
+    syncResponse: row.sync_response === null ? null : Boolean(row.sync_response),
+    enabled: row.enabled === null || row.enabled === undefined ? true : Boolean(row.enabled),
+    activeVersion: row.deployed_version,
+    source: row.source,
+    updatedAt: row.updated_at,
+  };
+}
+
+export interface StepWriteInput {
+  name: string;
+  kind?: WorkflowStepKind;
+  language?: string;
+  code?: string;
+  delayMs?: number | null;
+  packages?: string[] | null;
+  env?: Record<string, string> | null;
+  retries?: number | null;
+  timeoutMs?: number | null;
+  condition?: string | null;
+  continueOnError?: boolean;
+}
+
+export class WorkflowRepo {
+  private store: StoreDb;
+
+  constructor(store: StoreDb) {
+    this.store = store;
+  }
+
+  private get db() {
+    return this.store.db;
+  }
+
+  listWorkflows(): WorkflowMeta[] {
+    const rows = this.db
+      .query<WorkflowRow, []>("SELECT * FROM workflows ORDER BY workflow")
+      .all();
+    return rows.map(metaFromRow);
+  }
+
+  getWorkflowMeta(workflow: string): WorkflowMeta | undefined {
+    const row = this.db
+      .query<WorkflowRow, [string]>("SELECT * FROM workflows WHERE workflow = ?")
+      .get(workflow);
+    return row ? metaFromRow(row) : undefined;
+  }
+
+  upsertWorkflowMeta(input: {
+    workflow: string;
+    displayName?: string | null;
+    category?: string | null;
+    description?: string | null;
+    triggers?: Trigger[];
+    timeoutMs?: number | null;
+    retries?: number | null;
+    concurrency?: number | null;
+    maxQueue?: number | null;
+    syncResponse?: boolean | null;
+    enabled?: boolean;
+    activeVersion?: number | null;
+    source?: string | null;
+  }): void {
+    const current = this.getWorkflowMeta(input.workflow);
+    const now = nowIso();
+    const syncResponse =
+      input.syncResponse === undefined ? current?.syncResponse ?? null : input.syncResponse;
+    const triggers = input.triggers === undefined ? current?.triggers ?? [] : input.triggers;
+    const enabled = input.enabled === undefined ? current?.enabled ?? true : input.enabled;
+    const activeVersion =
+      input.activeVersion === undefined ? current?.activeVersion ?? null : input.activeVersion;
+
+    this.db
+      .query(
+        `INSERT INTO workflows
+         (workflow, display_name, category, description, triggers, timeout_ms, retries, concurrency, max_queue, sync_response, enabled, deployed_version, source, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(workflow) DO UPDATE SET
+           display_name = excluded.display_name,
+           category = excluded.category,
+           description = excluded.description,
+           triggers = excluded.triggers,
+           timeout_ms = excluded.timeout_ms,
+           retries = excluded.retries,
+           concurrency = excluded.concurrency,
+           max_queue = excluded.max_queue,
+           sync_response = excluded.sync_response,
+           enabled = excluded.enabled,
+           deployed_version = excluded.deployed_version,
+           source = excluded.source,
+           updated_at = excluded.updated_at`
+      )
+      .run(
+        input.workflow,
+        input.displayName === undefined ? current?.displayName ?? null : input.displayName,
+        input.category === undefined ? current?.category ?? null : input.category,
+        input.description === undefined ? current?.description ?? null : input.description,
+        toJson(triggers),
+        input.timeoutMs === undefined ? current?.timeoutMs ?? null : input.timeoutMs,
+        input.retries === undefined ? current?.retries ?? null : input.retries,
+        input.concurrency === undefined ? current?.concurrency ?? null : input.concurrency,
+        input.maxQueue === undefined ? current?.maxQueue ?? null : input.maxQueue,
+        syncResponse === null ? null : Number(syncResponse),
+        enabled ? 1 : 0,
+        activeVersion,
+        input.source === undefined ? current?.source ?? null : input.source,
+        now,
+        now
+      );
+  }
+
+  setWorkflowEnabled(workflow: string, enabled: boolean): void {
+    const existing = this.getWorkflowMeta(workflow);
+    const now = nowIso();
+    if (!existing) {
+      this.db
+        .query(
+          `INSERT INTO workflows (workflow, description, triggers, enabled, deployed_version, source, created_at, updated_at)
+           VALUES (?, NULL, '[]', ?, NULL, NULL, ?, ?)`
+        )
+        .run(workflow, enabled ? 1 : 0, now, now);
+      return;
+    }
+    this.db
+      .query("UPDATE workflows SET enabled = ?, updated_at = ? WHERE workflow = ?")
+      .run(enabled ? 1 : 0, now, workflow);
+  }
+
+  setActiveVersion(workflow: string, version: number | null): void {
+    const existing = this.getWorkflowMeta(workflow);
+    if (!existing) {
+      this.upsertWorkflowMeta({ workflow, activeVersion: version });
+      return;
+    }
+    this.db
+      .query("UPDATE workflows SET deployed_version = ?, updated_at = ? WHERE workflow = ?")
+      .run(version, nowIso(), workflow);
+  }
+
+  /* --------------------------------------------------------- workflow steps */
+
+  listWorkflowSteps(workflow: string): WorkflowStepRow[] {
+    return this.db
+      .query<WorkflowStepRow, [string]>(
+        "SELECT * FROM workflow_steps WHERE workflow = ? ORDER BY position, name"
+      )
+      .all(workflow);
+  }
+
+  isWorkflowSeeded(workflow: string): boolean {
+    const row = this.db
+      .query<{ workflow: string }, [string]>(
+        "SELECT workflow FROM workflow_seeded WHERE workflow = ?"
+      )
+      .get(workflow);
+    return Boolean(row);
+  }
+
+  isWorkflowDismissed(workflow: string): boolean {
+    const row = this.db
+      .query<{ dismissed: number }, [string]>(
+        "SELECT dismissed FROM workflow_seeded WHERE workflow = ?"
+      )
+      .get(workflow);
+    return Boolean(row?.dismissed);
+  }
+
+  markWorkflowSeeded(workflow: string, dismissed = false): void {
+    this.db
+      .query(
+        `INSERT INTO workflow_seeded (workflow, seeded_at, dismissed) VALUES (?, ?, ?)
+         ON CONFLICT(workflow) DO UPDATE SET dismissed = excluded.dismissed`
+      )
+      .run(workflow, nowIso(), dismissed ? 1 : 0);
+  }
+
+  seedWorkflowSteps(workflow: string, steps: StepWriteInput[]): void {
+    if (this.isWorkflowSeeded(workflow)) return;
+    const now = nowIso();
+    this.store.transaction(() => {
+      let position = this.nextPosition(workflow);
+      const insert = this.db.query(
+        `INSERT OR IGNORE INTO workflow_steps
+         (workflow, name, kind, language, code, delay_ms, packages, env, retries, timeout_ms, condition, continue_on_error, position, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      for (const step of steps) {
+        const kind = step.kind ?? "code";
+        insert.run(
+          workflow,
+          step.name,
+          kind,
+          step.language ?? (kind === "delay" ? "" : "node"),
+          step.code ?? "",
+          step.delayMs ?? null,
+          step.packages ? toJson(step.packages) : null,
+          step.env ? toJson(step.env) : null,
+          step.retries ?? null,
+          step.timeoutMs ?? null,
+          step.condition ?? null,
+          step.continueOnError ? 1 : 0,
+          position,
+          now
+        );
+        position += 1;
+      }
+      this.markWorkflowSeeded(workflow, false);
+    });
+  }
+
+  seedWorkflowDefinition(
+    meta: Parameters<WorkflowRepo["upsertWorkflowMeta"]>[0],
+    steps: StepWriteInput[]
+  ): void {
+    if (this.isWorkflowSeeded(meta.workflow)) return;
+    this.store.transaction(() => {
+      if (!this.getWorkflowMeta(meta.workflow)) {
+        this.upsertWorkflowMeta(meta);
+      }
+      this.seedWorkflowSteps(meta.workflow, steps);
+    });
+  }
+
+  addWorkflowStep(input: StepWriteInput & { workflow: string; position?: number }): void {
+    this.store.transaction(() => {
+      const count = this.countWorkflowSteps(input.workflow);
+      const position = Math.max(0, Math.min(input.position ?? count, count));
+      const kind = input.kind ?? "code";
+      this.db
+        .query("UPDATE workflow_steps SET position = position + 1 WHERE workflow = ? AND position >= ?")
+        .run(input.workflow, position);
+      this.db
+        .query(
+          `INSERT INTO workflow_steps
+           (workflow, name, kind, language, code, delay_ms, packages, env, retries, timeout_ms, condition, continue_on_error, position, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+        )
+        .run(
+          input.workflow,
+          input.name,
+          kind,
+          input.language ?? (kind === "delay" ? "" : "node"),
+          input.code ?? "",
+          input.delayMs ?? null,
+          input.packages ? toJson(input.packages) : null,
+          input.env ? toJson(input.env) : null,
+          input.retries ?? null,
+          input.timeoutMs ?? null,
+          input.condition ?? null,
+          input.continueOnError ? 1 : 0,
+          position,
+          nowIso()
+        );
+    });
+  }
+
+  updateWorkflowStep(input: {
+    workflow: string;
+    name: string;
+    newName?: string;
+    kind?: WorkflowStepKind;
+    code?: string;
+    language?: string;
+    delayMs?: number | null;
+    packages?: string[] | null;
+    env?: Record<string, string> | null;
+    retries?: number | null;
+    timeoutMs?: number | null;
+    condition?: string | null;
+    continueOnError?: boolean;
+  }): void {
+    const current = this.db
+      .query<WorkflowStepRow, [string, string]>(
+        "SELECT * FROM workflow_steps WHERE workflow = ? AND name = ?"
+      )
+      .get(input.workflow, input.name);
+    if (!current) throw new Error(`unknown step "${input.name}" in workflow "${input.workflow}"`);
+    const nextKind = (input.kind ?? current.kind ?? "code") as WorkflowStepKind;
+    const next = {
+      name: input.newName ?? current.name,
+      kind: nextKind,
+      code: input.code ?? current.code,
+      language: input.language ?? (nextKind === "delay" || nextKind === "http" ? "" : current.language || "node"),
+      delayMs: input.delayMs === undefined ? current.delay_ms : input.delayMs,
+      packages: input.packages === undefined ? current.packages : input.packages ? toJson(input.packages) : null,
+      env: input.env === undefined ? current.env : input.env ? toJson(input.env) : null,
+      retries: input.retries === undefined ? current.retries : input.retries,
+      timeoutMs: input.timeoutMs === undefined ? current.timeout_ms : input.timeoutMs,
+      condition: input.condition === undefined ? current.condition : input.condition,
+      continueOnError:
+        input.continueOnError === undefined ? Boolean(current.continue_on_error) : input.continueOnError,
+    };
+    this.db
+      .query(
+        `UPDATE workflow_steps SET name = ?, kind = ?, code = ?, language = ?, delay_ms = ?, packages = ?, env = ?,
+         retries = ?, timeout_ms = ?, condition = ?, continue_on_error = ?, updated_at = ?
+         WHERE workflow = ? AND name = ?`
+      )
+      .run(
+        next.name,
+        next.kind,
+        next.code,
+        next.language,
+        next.delayMs,
+        next.packages,
+        next.env,
+        next.retries,
+        next.timeoutMs,
+        next.condition,
+        next.continueOnError ? 1 : 0,
+        nowIso(),
+        input.workflow,
+        input.name
+      );
+  }
+
+  deleteWorkflowStep(workflow: string, name: string): void {
+    this.store.transaction(() => {
+      this.db
+        .query("DELETE FROM workflow_steps WHERE workflow = ? AND name = ?")
+        .run(workflow, name);
+      this.compactPositions(workflow);
+    });
+  }
+
+  moveWorkflowStep(workflow: string, name: string, toIndex: number): boolean {
+    const rows = this.listWorkflowSteps(workflow);
+    const from = rows.findIndex((row) => row.name === name);
+    if (from === -1) return false;
+    const target = Math.max(0, Math.min(rows.length - 1, toIndex));
+    if (from === target) return true;
+    const [moved] = rows.splice(from, 1);
+    rows.splice(target, 0, moved);
+    this.store.transaction(() => {
+      const update = this.db.query(
+        "UPDATE workflow_steps SET position = ? WHERE workflow = ? AND name = ?"
+      );
+      rows.forEach((row, index) => update.run(index, workflow, row.name));
+    });
+    return true;
+  }
+
+  replaceWorkflowSteps(workflow: string, steps: StepWriteInput[]): void {
+    this.store.transaction(() => {
+      this.db.query("DELETE FROM workflow_steps WHERE workflow = ?").run(workflow);
+      const insert = this.db.query(
+        `INSERT INTO workflow_steps
+         (workflow, name, kind, language, code, delay_ms, packages, env, retries, timeout_ms, condition, continue_on_error, position, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      );
+      const now = nowIso();
+      steps.forEach((step, index) => {
+        const kind = step.kind ?? "code";
+        insert.run(
+          workflow,
+          step.name,
+          kind,
+          step.language ?? (kind === "delay" ? "" : "node"),
+          step.code ?? "",
+          step.delayMs ?? null,
+          step.packages ? toJson(step.packages) : null,
+          step.env ? toJson(step.env) : null,
+          step.retries ?? null,
+          step.timeoutMs ?? null,
+          step.condition ?? null,
+          step.continueOnError ? 1 : 0,
+          index,
+          now
+        );
+      });
+    });
+  }
+
+  countWorkflowSteps(workflow: string): number {
+    const row = this.db
+      .query<{ count: number }, [string]>(
+        "SELECT COUNT(*) AS count FROM workflow_steps WHERE workflow = ?"
+      )
+      .get(workflow);
+    return row?.count ?? 0;
+  }
+
+  resetWorkflowSeeding(workflow: string): void {
+    this.db.query("DELETE FROM workflow_seeded WHERE workflow = ?").run(workflow);
+  }
+
+  deleteWorkflowData(workflow: string, options: { keepDismissed?: boolean } = {}): void {
+    this.store.transaction(() => {
+      this.db
+        .query(
+          "UPDATE runs SET status = 'cancelled', finished_at = ?, error = 'workflow deleted' WHERE workflow = ? AND status IN ('running', 'suspended', 'queued')"
+        )
+        .run(nowIso(), workflow);
+      this.db.query("DELETE FROM workflow_steps WHERE workflow = ?").run(workflow);
+      this.db.query("DELETE FROM workflows WHERE workflow = ?").run(workflow);
+      this.db.query("DELETE FROM workflow_versions WHERE workflow = ?").run(workflow);
+      this.db.query("DELETE FROM suspensions WHERE workflow = ?").run(workflow);
+      if (options.keepDismissed !== false) {
+        this.markWorkflowSeeded(workflow, true);
+      } else {
+        this.db.query("DELETE FROM workflow_seeded WHERE workflow = ?").run(workflow);
+      }
+    });
+  }
+
+  private nextPosition(workflow: string): number {
+    const row = this.db
+      .query<{ next: number }, [string]>(
+        "SELECT COALESCE(MAX(position), -1) + 1 AS next FROM workflow_steps WHERE workflow = ?"
+      )
+      .get(workflow);
+    return row?.next ?? 0;
+  }
+
+  private compactPositions(workflow: string): void {
+    const rows = this.db
+      .query<{ name: string }, [string]>(
+        "SELECT name FROM workflow_steps WHERE workflow = ? ORDER BY position, name"
+      )
+      .all(workflow);
+    const update = this.db.query(
+      "UPDATE workflow_steps SET position = ? WHERE workflow = ? AND name = ?"
+    );
+    rows.forEach((row, index) => update.run(index, workflow, row.name));
+  }
+
+  /* --------------------------------------------------------------- versions */
+
+  createVersion(
+    workflow: string,
+    steps: StoredStep[],
+    meta: WorkflowMeta,
+    createdAt: string = nowIso()
+  ): number {
+    return this.store.transaction(() => {
+      const row = this.db
+        .query<{ next: number }, [string]>(
+          "SELECT COALESCE(MAX(version), 0) + 1 AS next FROM workflow_versions WHERE workflow = ?"
+        )
+        .get(workflow);
+      const version = row?.next ?? 1;
+      this.db
+        .query(
+          "INSERT INTO workflow_versions (workflow, version, steps, meta, created_at) VALUES (?, ?, ?, ?, ?)"
+        )
+        .run(workflow, version, toJson(steps), toJson(meta), createdAt);
+      return version;
+    });
+  }
+
+  saveSnapshot(
+    workflow: string,
+    steps: StoredStep[],
+    meta: Omit<WorkflowMeta, "updatedAt" | "activeVersion">,
+    audit: {
+      note: string | null;
+      actor: string | null;
+      createdAt?: string;
+    }
+  ): number {
+    const createdAt = audit.createdAt ?? nowIso();
+    return this.store.transaction(() => {
+      const version = this.createVersion(
+        workflow,
+        steps,
+        {
+          ...meta,
+          note: audit.note,
+          actor: audit.actor,
+          createdAt,
+          updatedAt: createdAt,
+          activeVersion: null,
+        },
+        createdAt
+      );
+      this.upsertWorkflowMeta({ ...meta, activeVersion: version });
+      return version;
+    });
+  }
+
+  activateVersion(workflow: string, version: number): boolean {
+    return this.store.transaction(() => {
+      const snapshot = this.getVersion(workflow, version);
+      if (!snapshot) return false;
+      const current = this.getWorkflowMeta(workflow);
+      // Rollback must not accidentally start a paused workflow, nor pause an active one.
+      const enabled = current ? current.enabled : snapshot.meta.enabled;
+      const meta = snapshot.meta;
+      this.replaceWorkflowSteps(workflow, snapshot.steps);
+      this.upsertWorkflowMeta({
+        workflow,
+        description: meta.description,
+        triggers: meta.triggers,
+        timeoutMs: meta.timeoutMs,
+        concurrency: meta.concurrency,
+        maxQueue: meta.maxQueue,
+        syncResponse: meta.syncResponse,
+        enabled,
+        activeVersion: version,
+        source: meta.source ?? null,
+      });
+      return true;
+    });
+  }
+
+  listVersions(workflow: string): WorkflowVersionSummary[] {
+    const active = this.getWorkflowMeta(workflow)?.activeVersion ?? null;
+    const rows = this.db
+      .query<{ version: number; steps: string; meta: string; created_at: string }, [string]>(
+        "SELECT version, steps, meta, created_at FROM workflow_versions WHERE workflow = ? ORDER BY version DESC"
+      )
+      .all(workflow);
+    return rows.map((row) => {
+      const steps = fromJson<StoredStep[]>(row.steps) ?? [];
+      const meta = fromJson<WorkflowMeta>(row.meta);
+      return {
+        version: row.version,
+        createdAt: row.created_at,
+        stepCount: steps.length,
+        description: meta?.description ?? null,
+        active: row.version === active,
+        note: meta?.note ?? null,
+        actor: meta?.actor ?? null,
+      };
+    });
+  }
+
+  getVersion(workflow: string, version: number): WorkflowVersion | undefined {
+    const row = this.db
+      .query<{ workflow: string; version: number; steps: string; meta: string; created_at: string }, [string, number]>(
+        "SELECT * FROM workflow_versions WHERE workflow = ? AND version = ?"
+      )
+      .get(workflow, version);
+    if (!row) return undefined;
+    const raw = fromJson<Partial<WorkflowMeta>>(row.meta);
+    const meta: WorkflowMeta = {
+      workflow: raw?.workflow ?? row.workflow,
+      description: raw?.description ?? null,
+      triggers: raw?.triggers ?? [],
+      timeoutMs: raw?.timeoutMs ?? null,
+      concurrency: raw?.concurrency ?? null,
+      maxQueue: raw?.maxQueue ?? null,
+      syncResponse: raw?.syncResponse ?? null,
+      enabled: raw?.enabled ?? true,
+      activeVersion: raw?.activeVersion ?? null,
+      source: raw?.source ?? null,
+      updatedAt: raw?.updatedAt ?? row.created_at,
+      note: raw?.note ?? null,
+      actor: raw?.actor ?? null,
+      createdAt: raw?.createdAt ?? row.created_at,
+    };
+    return {
+      workflow: row.workflow,
+      version: row.version,
+      steps: fromJson<StoredStep[]>(row.steps) ?? [],
+      meta,
+      createdAt: row.created_at,
+    };
+  }
+}

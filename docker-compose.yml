@@ -1,0 +1,25 @@
+services:
+  flowkit:
+    build: .
+    container_name: flowkit
+    restart: unless-stopped
+    ports:
+      # Local-only by default. Change to "3000:3000" only behind your own
+      # reverse proxy/auth; the admin UI can read secrets and download the DB.
+      - "127.0.0.1:3000:3000"
+    environment:
+      FLOWKIT_DATA_DIR: /data
+      PORT: "3000"
+      HOST: 0.0.0.0
+      TZ: Asia/Shanghai
+    volumes:
+      - ./data:/data
+      # Mount extra workflow files if you keep them outside the repo:
+      # - ./my-workflows:/app/workflows:ro
+    healthcheck:
+      test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/api/health"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+    stop_grace_period: 30s

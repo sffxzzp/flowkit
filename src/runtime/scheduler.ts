@@ -1,0 +1,343 @@
+import { createHash } from "node:crypto";
+import { Cron } from "croner";
+import type { Event, PollTrigger, Workflow } from "../sdk/types.ts";
+import { dispatch, newEventId } from "./dispatch.ts";
+import { logStructured } from "./log.ts";
+import type { Store } from "./store.ts";
+
+export interface SchedulerOptions {
+  store: Store;
+  workflows: Workflow[];
+  emit?: (name: string, payload: unknown) => string[];
+  log?: (message: string) => void;
+}
+
+export interface SchedulerHandle {
+  stop: () => void;
+  reload: (workflows: Workflow[]) => void;
+}
+
+const POLL_STATE_NAMESPACE = "_sources";
+
+/** Future fire times for the builder's cron preview. Throws on bad input. */
+export function cronNextRuns(schedule: string, timezone?: string, count = 5): Date[] {
+  const calculator = new Cron(schedule, { paused: true, timezone });
+  try {
+    return calculator.nextRuns(Math.max(1, Math.min(20, count)));
+  } finally {
+    calculator.stop();
+  }
+}
+
+function cronStateHash(schedule: string, timezone?: string): string {
+  return createHash("sha1").update(`${schedule}|${timezone ?? ""}`).digest("hex").slice(0, 12);
+}
+
+function cronStateKey(workflow: string, schedule: string, timezone?: string): string {
+  return `_cron:${workflow}:${cronStateHash(schedule, timezone)}`;
+}
+
+function legacyCronStateKey(workflow: string, schedule: string, timezone?: string): string {
+  return `_cron:production:${workflow}:${cronStateHash(schedule, timezone)}`;
+}
+
+/**
+ * Runs cron triggers, HTTP poll sources and due suspensions. Paused workflows
+ * are skipped for cron, poll and event triggers; manual runs and due
+ * suspensions continue to work so paused workflows can still be debugged.
+ */
+export function startScheduler(options: SchedulerOptions): SchedulerHandle {
+  const log = options.log ?? ((message: string) => console.log(message));
+  const dropped = (workflow: Workflow, event: string): void => {
+    logStructured("queue full, event dropped", {
+      level: "warn",
+      workflow: workflow.name,
+      event,
+    });
+  };
+  let workflows = options.workflows;
+  const jobs: Cron[] = [];
+  const triggerTimers: NodeJS.Timeout[] = [];
+  const pollInFlight = new Set<string>();
+  const resuming = new Set<string>();
+  let stopped = false;
+
+  function stopJobs(): void {
+    for (const job of jobs.splice(0)) job.stop();
+    for (const timer of triggerTimers.splice(0)) clearInterval(timer);
+  }
+
+  function build(): void {
+    stopJobs();
+    for (const workflow of workflows) {
+      if (workflow.enabled === false) continue;
+      for (const trigger of workflow.triggers) {
+        if (trigger.type === "cron") {
+          const stateKey = cronStateKey(workflow.name, trigger.schedule, trigger.timezone);
+          const fire = (payload: Record<string, unknown>): void => {
+            const event: Event = {
+              id: newEventId(),
+              type: "cron",
+              at: new Date().toISOString(),
+              payload,
+              headers: {},
+              query: {},
+            };
+            const run = dispatch(options.store, workflow, event, {
+              emit: options.emit,
+            });
+            if (!run) {
+              dropped(workflow, "cron");
+              return;
+            }
+            options.store.setSetting(stateKey, new Date().toISOString());
+            logStructured(`started ${run.runId}`, {
+              workflow: workflow.name,
+              runId: run.runId,
+              event: "cron",
+            });
+            run.done
+              .then((result) =>
+                logStructured(`${result.id} ${result.status} (${result.durationMs}ms)`, {
+                  workflow: workflow.name,
+                  runId: result.id,
+                  event: "cron",
+                })
+              )
+              .catch((err: unknown) =>
+                logStructured(String(err), {
+                  level: "error",
+                  workflow: workflow.name,
+                  event: "cron",
+                })
+              );
+          };
+
+          const job = new Cron(
+            trigger.schedule,
+            { timezone: trigger.timezone, protect: true },
+            () => fire({ schedule: trigger.schedule })
+          );
+          jobs.push(job);
+
+          if (trigger.catchUp) {
+            // Fall back to the legacy production-scoped key once so old catch-up
+            // state survives the single-environment upgrade.
+            const last =
+              options.store.getSetting(stateKey) ??
+              options.store.getSetting(
+                legacyCronStateKey(workflow.name, trigger.schedule, trigger.timezone)
+              );
+            const lastAt = last ? Date.parse(last) : NaN;
+            if (Number.isFinite(lastAt)) {
+              const calculator = new Cron(trigger.schedule, {
+                paused: true,
+                timezone: trigger.timezone,
+              });
+              const missed = calculator.nextRun(new Date(lastAt));
+              calculator.stop();
+              if (missed && missed.getTime() <= Date.now() + 50) {
+                logStructured(`missed ${missed.toISOString()}, catching up once`, {
+                  level: "warn",
+                  workflow: workflow.name,
+                  event: "cron",
+                });
+                fire({
+                  schedule: trigger.schedule,
+                  catchUp: true,
+                  missedSince: last,
+                });
+              }
+            }
+          }
+
+          const next = job.nextRun();
+          logStructured(
+            `"${trigger.schedule}"${trigger.timezone ? ` (${trigger.timezone})` : ""}, next ${
+              next ? next.toISOString() : "never"
+            }`,
+            { workflow: workflow.name, event: "cron" }
+          );
+        } else if (trigger.type === "poll") {
+          const interval = Math.max(10, trigger.interval || 60) * 1000;
+          const timer = setInterval(() => {
+            void pollOnce(workflow, trigger).catch((err: unknown) =>
+              log(`[poll] ${workflow.name}: ${err instanceof Error ? err.message : String(err)}`)
+            );
+          }, interval);
+          timer.unref?.();
+          triggerTimers.push(timer);
+          void pollOnce(workflow, trigger).catch(() => undefined);
+          log(
+            `[poll] ${workflow.name}: ${trigger.method ?? "GET"} ${trigger.url} every ${interval / 1000}s`
+          );
+        }
+      }
+    }
+  }
+
+  async function pollOnce(workflow: Workflow, trigger: PollTrigger): Promise<void> {
+    if (stopped || workflow.enabled === false) return;
+    const key = pollKey(workflow, trigger);
+    if (pollInFlight.has(key)) return;
+    pollInFlight.add(key);
+    try {
+      const url = trigger.url;
+      if (!/^https?:\/\//.test(url)) {
+        log(`[poll] ${workflow.name}: invalid url ${url}`);
+        return;
+      }
+      const response = await fetch(url, {
+        method: trigger.method ?? "GET",
+        headers: { accept: "application/json", ...(trigger.headers ?? {}) },
+        body: trigger.body === undefined ? undefined : JSON.stringify(trigger.body),
+        signal: AbortSignal.timeout(30_000),
+      });
+      if (!response.ok) {
+        log(`[poll] ${workflow.name}: ${url} returned ${response.status}`);
+        return;
+      }
+      const body = (await response.json()) as unknown;
+      const list = trigger.path ? getPath(body, trigger.path) : body;
+      const items = Array.isArray(list) ? list : list === undefined || list === null ? [] : [list];
+
+      const state =
+        (options.store.getKV(POLL_STATE_NAMESPACE, key) as
+          | { primed?: boolean; seen?: string[] }
+          | undefined) ?? {};
+      const seen = new Set<string>(state.seen ?? []);
+      const ids = items.map((item) => itemId(item, trigger.idField));
+      const fresh = items.filter((_item, index) => !seen.has(ids[index]));
+
+      if (!state.primed) {
+        options.store.setKV(POLL_STATE_NAMESPACE, key, {
+          primed: true,
+          seen: ids.slice(-1000),
+        });
+        log(`[poll] ${workflow.name}: primed with ${ids.length} existing item(s)`);
+        return;
+      }
+
+      for (const id of ids) seen.add(id);
+      options.store.setKV(POLL_STATE_NAMESPACE, key, {
+        primed: true,
+        seen: [...seen].slice(-1000),
+      });
+
+      const capped = fresh.slice(0, 50);
+      if (fresh.length > capped.length) {
+        log(`[poll] ${workflow.name}: ${fresh.length - capped.length} item(s) over the 50/run cap`);
+      }
+      for (const item of capped) {
+        const event: Event = {
+          id: newEventId(),
+          type: "poll",
+          at: new Date().toISOString(),
+          payload: item,
+          headers: {},
+          query: {},
+          name: trigger.name,
+        };
+        const run = dispatch(options.store, workflow, event, {
+          emit: options.emit,
+        });
+        if (!run) {
+          dropped(workflow, "poll");
+          return;
+        }
+        logStructured(`new item → ${run.runId}`, {
+          workflow: workflow.name,
+          runId: run.runId,
+          event: "poll",
+        });
+      }
+    } finally {
+      pollInFlight.delete(key);
+    }
+  }
+
+  function resumeDue(): void {
+    if (stopped) return;
+    for (const suspension of options.store.dueSuspensions()) {
+      if (resuming.has(suspension.runId)) continue;
+      if (options.store.getRunStatus(suspension.runId) !== "suspended") continue;
+      const workflow = workflows.find((candidate) => candidate.name === suspension.workflow);
+      if (!workflow) continue;
+      const detail = options.store.getRun(suspension.runId);
+      if (!detail) continue;
+      let event: Event;
+      try {
+        event = JSON.parse(detail.run.event ?? "null") as Event;
+      } catch {
+        continue;
+      }
+      if (!event) continue;
+      resuming.add(suspension.runId);
+      const run = dispatch(options.store, workflow, event, {
+        runId: suspension.runId,
+        resume: true,
+        emit: options.emit,
+      });
+      if (!run) {
+        resuming.delete(suspension.runId);
+        continue;
+      }
+      void run.done.catch(() => undefined).finally(() => resuming.delete(suspension.runId));
+      log(`[resume] ${suspension.runId} (${workflow.name}) after delay`);
+    }
+  }
+
+  build();
+  // Kept independent of triggerTimers so reload() never stops suspension recovery.
+  const resumeTimer = setInterval(resumeDue, 2_000);
+  resumeTimer.unref?.();
+
+  return {
+    stop() {
+      stopped = true;
+      clearInterval(resumeTimer);
+      stopJobs();
+    },
+    reload(next: Workflow[]) {
+      workflows = next;
+      if (!stopped) build();
+    },
+  };
+}
+
+function pollKey(workflow: Workflow, trigger: PollTrigger): string {
+  const hash = createHash("sha1")
+    .update(`${workflow.name}|${trigger.url}|${trigger.method ?? "GET"}|${trigger.path ?? ""}`)
+    .digest("hex")
+    .slice(0, 16);
+  return `poll:${workflow.name}:${hash}`;
+}
+
+function itemId(item: unknown, field?: string): string {
+  const value = field ? getPath(item, field) : undefined;
+  if (value !== undefined && value !== null) return String(value);
+  return createHash("sha1").update(stableJson(item)).digest("hex");
+}
+
+function stableJson(value: unknown): string {
+  try {
+    return JSON.stringify(value) ?? "null";
+  } catch {
+    return String(value);
+  }
+}
+
+function getPath(value: unknown, path: string): unknown {
+  let current = value;
+  for (const part of path.split(".").filter(Boolean)) {
+    if (Array.isArray(current)) {
+      const index = Number(part);
+      if (!Number.isInteger(index)) return undefined;
+      current = current[index];
+      continue;
+    }
+    if (current === null || typeof current !== "object") return undefined;
+    current = (current as Record<string, unknown>)[part];
+  }
+  return current;
+}
