@@ -805,6 +805,11 @@ body.fkb-body-lock { overflow: hidden !important; }
   background: color-mix(in srgb, #0ea5e9 13%, transparent);
   border-color: color-mix(in srgb, #0ea5e9 24%, transparent);
 }
+.fkb-lang-badge.lang-filter {
+  color: #f472b6;
+  background: color-mix(in srgb, #f472b6 13%, transparent);
+  border-color: color-mix(in srgb, #f472b6 24%, transparent);
+}
 .fkb-http-card {
   max-width: 780px;
   margin: 18px auto;
@@ -2443,7 +2448,10 @@ body.fkb-body-lock { overflow: hidden !important; }
     max-height: none;
     overflow: visible;
     margin-top: 6px;
+    gap: 0;
+    padding: 3px;
   }
+  .fkb-add-item { padding: 6px 8px; }
   .fkb-switch-label { display: none; }
   .fkb-switch { padding: 0 5px; }
   .fkb-topbar { gap: 6px; }

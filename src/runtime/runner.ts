@@ -245,14 +245,26 @@ export async function execute(
     get<T = unknown>(key: string): T | undefined {
       return store.getKV(workflow.name, key) as T | undefined;
     },
-    set(key, value) {
-      store.setKV(workflow.name, key, value);
+    set(key, value, opts) {
+      store.setKV(workflow.name, key, value, opts);
     },
     delete(key) {
       store.deleteKV(workflow.name, key);
     },
-    keys() {
-      return store.listKVEntries(workflow.name).map((entry) => entry.key);
+    keys(prefix) {
+      return store.keysKV(workflow.name, prefix);
+    },
+    incr(key, delta) {
+      return store.incrKV(workflow.name, key, delta);
+    },
+    setIfAbsent(key, value, opts) {
+      return store.setIfAbsentKV(workflow.name, key, value, opts);
+    },
+    mget(keys) {
+      return store.mgetKV(workflow.name, keys);
+    },
+    mset(entries, opts) {
+      return store.msetKV(workflow.name, entries, opts);
     },
   };
 
@@ -302,6 +314,23 @@ export async function execute(
 
   const context = (): StepContext => ({ event, steps: { ...steps }, step: stepApi, $: dollar });
 
+  const evaluateExpression = (expression: string, stepName: string): boolean => {
+    try {
+      const evaluate = new Function(
+        "steps",
+        "trigger",
+        "$",
+        `"use strict"; return Boolean(${expression});`
+      ) as (steps: unknown, trigger: Event, dollar: Dollar) => boolean;
+      return evaluate({ trigger: triggerContextFor(event, workflow.name), ...steps }, event, dollar);
+    } catch (err) {
+      const message = redact(`condition failed: ${errorMessage(err)}`);
+      store.saveStep({ runId: id, step: stepName, status: "failed", durationMs: 0, error: message });
+      log(stepName, "error", message);
+      throw Object.assign(new Error(message), { stepReported: true });
+    }
+  };
+
   const runStep = async <T>(
     name: string,
     fn: (ctx: StepContext) => T | Promise<T>,
@@ -322,21 +351,7 @@ export async function execute(
     if (isCancelled(id)) throw new CancelledError();
 
     if (opts.condition) {
-      let keep: boolean;
-      try {
-        const evaluate = new Function(
-          "steps",
-          "trigger",
-          "$",
-          `"use strict"; return Boolean(${opts.condition});`
-        ) as (steps: unknown, trigger: Event, dollar: Dollar) => boolean;
-        keep = evaluate({ trigger: triggerContextFor(event, workflow.name), ...steps }, event, dollar);
-      } catch (err) {
-        const message = redact(`condition failed: ${errorMessage(err)}`);
-        store.saveStep({ runId: id, step: name, status: "failed", durationMs: 0, error: message });
-        log(name, "error", message);
-        throw Object.assign(new Error(message), { stepReported: true });
-      }
+      const keep = evaluateExpression(opts.condition, name);
       if (!keep) {
         store.saveStep({ runId: id, step: name, status: "skipped", durationMs: 0 });
         log(name, "info", "skipped (condition false)");
@@ -470,6 +485,29 @@ export async function execute(
       );
     },
     code,
+    async filter(name: string, expression: string) {
+      if (Object.prototype.hasOwnProperty.call(steps, name)) {
+        throw new Error(`duplicate step name "${name}" in workflow "${workflow.name}"`);
+      }
+      if (checkpoints.has(name)) {
+        const cached = checkpoints.get(name);
+        steps[name] = cached;
+        exports[name] = cached;
+        log(name, "info", "checkpointed, skipped");
+        return cached as { passed: boolean };
+      }
+      if (isCancelled(id)) throw new CancelledError();
+      const stepStart = Date.now();
+      const passed = evaluateExpression(expression, name);
+      const value = { passed };
+      steps[name] = value;
+      exports[name] = value;
+      const durationMs = Date.now() - stepStart;
+      store.saveStep({ runId: id, step: name, status: "succeeded", durationMs, data: value });
+      log(name, "info", passed ? "filter passed" : "filter false — exiting run");
+      if (!passed) throw new FlowExit(`filter "${name}"`);
+      return value;
+    },
     async delay(name: string, ms: number, opts?: Pick<StepOptions, "condition">) {
       await runStep(
         name,
@@ -506,7 +544,9 @@ export async function execute(
             method?: string;
             url?: string;
             headers?: Record<string, string>;
+            query?: Record<string, unknown>;
             body?: string;
+            failOnError?: boolean;
           };
           try {
             parsed = JSON.parse(rawConfig || "{}") as typeof parsed;
@@ -527,7 +567,11 @@ export async function execute(
                   ? { trigger: { event }, ...steps }
                   : undefined;
             for (const part of parts) {
-              if (cur && typeof cur === "object" && part in (cur as Record<string, unknown>)) {
+              if (
+                cur &&
+                typeof cur === "object" &&
+                Object.prototype.hasOwnProperty.call(cur, part)
+              ) {
                 cur = (cur as Record<string, unknown>)[part];
               } else {
                 return "";
@@ -535,17 +579,42 @@ export async function execute(
             }
             return cur ?? "";
           };
+          const isInsideJsonString = (text: string, index: number): boolean => {
+            let inString = false;
+            for (let i = 0; i < index; i++) {
+              const ch = text[i];
+              if (ch === "\\") {
+                i++;
+              } else if (ch === '"') {
+                inString = !inString;
+              }
+            }
+            return inString;
+          };
+          const escapeJsonContent = (value: string): string =>
+            JSON.stringify(value).slice(1, -1);
           const interpolate = (input: string): string =>
-            input.replace(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g, (_match, expr: string) => {
+            input.replace(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g, (match, expr: string, offset: number) => {
               const value = lookupPath(expr);
-              return typeof value === "object" && value !== null
-                ? JSON.stringify(value)
-                : String(value ?? "");
+              const text =
+                typeof value === "object" && value !== null
+                  ? JSON.stringify(value)
+                  : String(value ?? "");
+              return isInsideJsonString(input, offset) ? escapeJsonContent(text) : text;
             });
 
           const method = String(parsed.method || "GET").trim().toUpperCase();
-          const url = interpolate(String(parsed.url || "").trim());
+          let url = interpolate(String(parsed.url || "").trim());
           if (!url) throw new Error(`http step "${name}" requires a URL`);
+          if (parsed.query && typeof parsed.query === "object" && !Array.isArray(parsed.query)) {
+            const params = new URLSearchParams();
+            for (const [k, v] of Object.entries(parsed.query)) {
+              if (v === undefined || v === null) continue;
+              params.append(k, interpolate(String(v)));
+            }
+            const queryString = params.toString();
+            if (queryString) url += (url.includes("?") ? "&" : "?") + queryString;
+          }
 
           const headers: Record<string, string> = {};
           if (parsed.headers && typeof parsed.headers === "object") {
@@ -586,7 +655,7 @@ export async function execute(
               resHeaders[key] = value;
             });
             log(name, res.ok ? "info" : "error", `HTTP ${res.status} ${res.statusText}`);
-            if (!res.ok) {
+            if (!res.ok && parsed.failOnError !== false) {
               throw new Error(`HTTP ${res.status} ${res.statusText}: ${text.slice(0, 300)}`);
             }
             return {

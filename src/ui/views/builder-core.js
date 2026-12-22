@@ -64,6 +64,7 @@ const META_FIELD_KEYS = {
   description: "versions.description",
   triggers: "versions.triggers",
   timeoutMs: "versions.timeoutMs",
+  retries: "versions.retries",
   concurrency: "versions.concurrency",
   maxQueue: "versions.maxQueue",
   syncResponse: "versions.syncResponse",
@@ -137,12 +138,13 @@ function currentStep() {
 }
 
 function normalizeStep(step) {
-  const kind = step.kind === "delay" || step.kind === "http" ? step.kind : "code";
+  const kind =
+    step.kind === "delay" || step.kind === "http" || step.kind === "filter" ? step.kind : "code";
   return {
     name: step.name,
     kind,
-    language: kind === "delay" || kind === "http" ? "" : step.language || "node",
-    code: kind === "delay" ? "" : step.code || "",
+    language: kind === "delay" || kind === "http" || kind === "filter" ? "" : step.language || "node",
+    code: kind === "delay" || kind === "filter" ? "" : step.code || "",
     delayMs: kind === "delay" ? Number.isFinite(Number(step.delayMs)) ? Number(step.delayMs) : 0 : null,
     packages: Array.isArray(step.packages) ? step.packages.filter(Boolean).map(String) : [],
     env: step.env && typeof step.env === "object" && !Array.isArray(step.env) ? { ...step.env } : {},

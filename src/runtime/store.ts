@@ -380,8 +380,42 @@ export class Store {
     return this.kv.getKV(namespace, key);
   }
 
-  setKV(namespace: string, key: string, value: unknown): void {
-    this.kv.setKV(namespace, key, value);
+  setKV(
+    namespace: string,
+    key: string,
+    value: unknown,
+    opts: { ttlMs?: number | null } = {}
+  ): void {
+    this.kv.setKV(namespace, key, value, opts);
+  }
+
+  keysKV(namespace: string, prefix = ""): string[] {
+    return this.kv.keysKV(namespace, prefix);
+  }
+
+  incrKV(namespace: string, key: string, delta = 1, opts: { ttlMs?: number | null } = {}): number {
+    return this.kv.incrKV(namespace, key, delta, opts);
+  }
+
+  setIfAbsentKV(
+    namespace: string,
+    key: string,
+    value: unknown,
+    opts: { ttlMs?: number | null } = {}
+  ): boolean {
+    return this.kv.setIfAbsentKV(namespace, key, value, opts);
+  }
+
+  mgetKV(namespace: string, keys: string[]): Record<string, unknown> {
+    return this.kv.mgetKV(namespace, keys);
+  }
+
+  msetKV(
+    namespace: string,
+    entries: Record<string, unknown>,
+    opts: { ttlMs?: number | null } = {}
+  ): number {
+    return this.kv.msetKV(namespace, entries, opts);
   }
 
   deleteKV(namespace: string, key: string): void {

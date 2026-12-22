@@ -75,6 +75,7 @@ export function statusBadge(status) {
 export function langShort(language, kind) {
   if (kind === "delay") return "WAIT";
   if (kind === "http") return "HTTP";
+  if (kind === "filter") return "FILTER";
   switch (String(language || "").toLowerCase()) {
     case "python":
     case "py":
@@ -94,6 +95,7 @@ export function langShort(language, kind) {
 export function langClass(language, kind) {
   if (kind === "delay") return "delay";
   if (kind === "http") return "http";
+  if (kind === "filter") return "filter";
   const l = String(language || "").toLowerCase();
   if (l === "python" || l === "py") return "python";
   if (l === "bash" || l === "sh" || l === "shell") return "bash";

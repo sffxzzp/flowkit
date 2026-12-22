@@ -50,6 +50,7 @@ export function registerDataRoutes(router: Router<RouteRequest>): void {
       key: entry.key,
       value: parseMaybe(entry.value),
       updatedAt: entry.updated_at,
+      expiresAt: entry.expires_at ?? null,
     });
   });
 
@@ -74,6 +75,7 @@ export function registerDataRoutes(router: Router<RouteRequest>): void {
         key: entry.key,
         value: parseMaybe(entry.value),
         updatedAt: entry.updated_at,
+        expiresAt: entry.expires_at ?? null,
       })),
       total: ctx.runtime.store.countKV(namespace, query),
     });
@@ -85,7 +87,17 @@ export function registerDataRoutes(router: Router<RouteRequest>): void {
       sendJson(res, 400, { error: "namespace and key are required" });
       return;
     }
-    ctx.runtime.store.setKV(body.namespace, body.key, body.value);
+    let ttlMs: number | null | undefined;
+    if (body.ttlMs === undefined) ttlMs = undefined;
+    else if (body.ttlMs === null || body.ttlMs === "") ttlMs = null;
+    else {
+      ttlMs = Number(body.ttlMs);
+      if (!Number.isFinite(ttlMs) || ttlMs < 0) {
+        sendJson(res, 400, { error: "ttlMs must be a non-negative number" });
+        return;
+      }
+    }
+    ctx.runtime.store.setKV(body.namespace, body.key, body.value, { ttlMs });
     sendJson(res, 200, { ok: true });
   });
 

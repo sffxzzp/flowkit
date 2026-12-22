@@ -53,6 +53,7 @@ export interface KVEntry {
   key: string;
   value: string;
   updated_at: string;
+  expires_at?: string | null;
 }
 
 export interface DataStoreInfo {
@@ -61,22 +62,47 @@ export interface DataStoreInfo {
   updatedAt: string;
 }
 
-export interface WorkflowMeta {
-  workflow: string;
-  displayName?: string | null;
-  category?: string | null;
+export interface WorkflowMetaFields {
+  displayName: string | null;
+  category: string | null;
   description: string | null;
   triggers: Trigger[];
   timeoutMs: number | null;
-  retries?: number | null;
+  retries: number | null;
   concurrency: number | null;
   maxQueue: number | null;
   syncResponse: boolean | null;
+  source: string | null;
+}
+
+export type WorkflowMetaSource = Partial<WorkflowMetaFields>;
+
+/**
+ * Single source of truth for workflow metadata copied between definitions,
+ * snapshots and bundles. Fields left undefined are omitted so callers keep
+ * their existing value.
+ */
+export function pickWorkflowMeta(source: WorkflowMetaSource): Partial<WorkflowMetaFields> {
+  const out: Partial<WorkflowMetaFields> = {};
+  if (source.displayName !== undefined) out.displayName = source.displayName ?? null;
+  if (source.category !== undefined) out.category = source.category ?? null;
+  if (source.description !== undefined) out.description = source.description ?? null;
+  if (source.triggers !== undefined) out.triggers = source.triggers ?? [];
+  if (source.timeoutMs !== undefined) out.timeoutMs = source.timeoutMs ?? null;
+  if (source.retries !== undefined) out.retries = source.retries ?? null;
+  if (source.concurrency !== undefined) out.concurrency = source.concurrency ?? null;
+  if (source.maxQueue !== undefined) out.maxQueue = source.maxQueue ?? null;
+  if (source.syncResponse !== undefined) out.syncResponse = source.syncResponse ?? null;
+  if (source.source !== undefined) out.source = source.source ?? null;
+  return out;
+}
+
+export interface WorkflowMeta extends WorkflowMetaFields {
+  workflow: string;
   /** Triggers are active only when enabled is true. */
   enabled: boolean;
   /** Active snapshot version (stored in the deployed_version column). */
   activeVersion: number | null;
-  source?: string | null;
   updatedAt: string;
   /** Snapshot audit fields, stored with each version snapshot. */
   note?: string | null;

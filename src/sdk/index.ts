@@ -41,6 +41,10 @@ export function defineWorkflow(config: WorkflowConfig): Workflow {
         if (!step.code) {
           throw new Error(`workflow "${config.name}": http step "${step.name}" needs config`);
         }
+      } else if (step.kind === "filter") {
+        if (typeof step.condition !== "string" || !step.condition.trim()) {
+          throw new Error(`workflow "${config.name}": filter step "${step.name}" needs condition`);
+        }
       } else {
         if (!step.language) {
           throw new Error(`workflow "${config.name}": step "${step.name}" needs language`);
@@ -74,6 +78,8 @@ function stepsRunner(steps: WorkflowStepDef[]) {
           condition: def.condition,
           continueOnError: def.continueOnError,
         });
+      } else if (def.kind === "filter") {
+        await step.filter(def.name, def.condition ?? "");
       } else {
         await step.code({ ...def, language: def.language ?? "node" });
       }

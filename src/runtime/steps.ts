@@ -49,6 +49,15 @@ export function toSeedStepInputs(steps: WorkflowStepDef[]): StepWriteInput[] {
         continueOnError: def.continueOnError,
       };
     }
+    if (kind === "filter") {
+      return {
+        name: def.name,
+        kind: "filter",
+        language: "",
+        code: "",
+        condition: def.condition,
+      };
+    }
     return {
       name: def.name,
       kind: "code",
@@ -79,6 +88,8 @@ export function applySteps(workflow: Workflow, steps: WorkflowStepDef[]): void {
           condition: def.condition,
           continueOnError: def.continueOnError,
         });
+      } else if (def.kind === "filter") {
+        await step.filter(def.name, def.condition ?? "");
       } else {
         await step.code({ ...def, language: def.language ?? "node" });
       }
@@ -130,7 +141,9 @@ export function workflowFromStore(store: Store, meta: WorkflowMeta): Workflow {
 /** Steps exactly as stored, used by publish snapshots and version writes. */
 export function storedSteps(store: Store, workflow: string): StoredStep[] {
   return store.listWorkflowSteps(workflow).map((row) => {
-    const kind = (row.kind === "delay" || row.kind === "http" ? row.kind : "code") as WorkflowStepKind;
+    const kind = (row.kind === "delay" || row.kind === "http" || row.kind === "filter"
+      ? row.kind
+      : "code") as WorkflowStepKind;
     return {
       name: row.name,
       kind,
@@ -166,6 +179,13 @@ export function readSteps(store: Store, workflow: string): WorkflowStepDef[] {
         timeoutMs: step.timeoutMs ?? undefined,
         condition: step.condition ?? undefined,
         continueOnError: step.continueOnError,
+      };
+    }
+    if (step.kind === "filter") {
+      return {
+        name: step.name,
+        kind: "filter",
+        condition: step.condition ?? undefined,
       };
     }
     return {
@@ -249,6 +269,21 @@ function workflowSource(input: {
           delayMs: step.delayMs ?? 0,
         };
         if (step.condition) out.condition = step.condition;
+        return out;
+      }
+      if (step.kind === "filter") {
+        return { name: step.name, kind: "filter", condition: step.condition ?? "" };
+      }
+      if (step.kind === "http") {
+        const out: Record<string, unknown> = {
+          name: step.name,
+          kind: "http",
+          code: step.code ?? "",
+        };
+        if (step.retries !== null && step.retries !== undefined) out.retries = step.retries;
+        if (step.timeoutMs !== null && step.timeoutMs !== undefined) out.timeoutMs = step.timeoutMs;
+        if (step.condition) out.condition = step.condition;
+        if (step.continueOnError) out.continueOnError = true;
         return out;
       }
       const out: Record<string, unknown> = {

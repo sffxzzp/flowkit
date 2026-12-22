@@ -41,22 +41,63 @@ export async function notifyFailure(
 
   const url = store.getSetting("error_webhook");
   if (!url) return;
+  const payload = {
+    runId: result.id,
+    workflow: workflow.name,
+    status: result.status,
+    error: result.error ?? null,
+    streak,
+    event,
+    at: new Date().toISOString(),
+  };
+  const text = [
+    `[flowkit] workflow "${workflow.name}" ${result.status}`,
+    `run: ${result.id}`,
+    `error: ${result.error ?? "none"}`,
+    `streak: ${streak}`,
+  ].join("\n");
   try {
-    await fetch(url, {
+    const formatted = formatWebhookPayload(url, text, payload);
+    await fetch(formatted.url, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify({
-        runId: result.id,
-        workflow: workflow.name,
-        status: result.status,
-        error: result.error ?? null,
-        streak,
-        event,
-        at: new Date().toISOString(),
-      }),
+      body: JSON.stringify(formatted.body),
       signal: AbortSignal.timeout(10_000),
     });
   } catch (err) {
     console.error(`[notify] ${workflow.name}: ${err instanceof Error ? err.message : String(err)}`);
   }
+}
+
+/**
+ * Adapt the alert body to common chat webhooks based on the URL host.
+ * Unknown URLs keep the generic flowkit JSON payload.
+ */
+export function formatWebhookPayload(
+  url: string,
+  text: string,
+  generic: Record<string, unknown>
+): { url: string; body: unknown } {
+  let host = "";
+  try {
+    host = new URL(url).hostname.toLowerCase();
+  } catch {
+    host = "";
+  }
+  if (host === "discord.com" || host.endsWith(".discord.com") || host === "discordapp.com" || host.endsWith(".discordapp.com")) {
+    return { url, body: { content: text.slice(0, 1900) } };
+  }
+  if (host === "hooks.slack.com" || host.endsWith(".slack.com")) {
+    return { url, body: { text } };
+  }
+  if (host.includes("feishu.cn") || host.includes("larksuite.com")) {
+    return { url, body: { msg_type: "text", content: { text } } };
+  }
+  if (host.includes("dingtalk.com")) {
+    return { url, body: { msgtype: "text", text: { content: text } } };
+  }
+  if (host === "api.telegram.org" || host.endsWith(".telegram.org")) {
+    return { url, body: { text, disable_web_page_preview: true } };
+  }
+  return { url, body: generic };
 }

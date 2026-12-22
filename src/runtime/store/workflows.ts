@@ -4,6 +4,7 @@ import type { StoreDb } from "./db.ts";
 import {
   fromJson,
   nowIso,
+  pickWorkflowMeta,
   toJson,
   type StoredStep,
   type WorkflowMeta,
@@ -245,7 +246,7 @@ export class WorkflowRepo {
           workflow,
           step.name,
           kind,
-          step.language ?? (kind === "delay" ? "" : "node"),
+          step.language ?? (kind === "delay" || kind === "http" || kind === "filter" ? "" : "node"),
           step.code ?? "",
           step.delayMs ?? null,
           step.packages ? toJson(step.packages) : null,
@@ -294,7 +295,7 @@ export class WorkflowRepo {
           input.workflow,
           input.name,
           kind,
-          input.language ?? (kind === "delay" ? "" : "node"),
+          input.language ?? (kind === "delay" || kind === "http" || kind === "filter" ? "" : "node"),
           input.code ?? "",
           input.delayMs ?? null,
           input.packages ? toJson(input.packages) : null,
@@ -335,7 +336,11 @@ export class WorkflowRepo {
       name: input.newName ?? current.name,
       kind: nextKind,
       code: input.code ?? current.code,
-      language: input.language ?? (nextKind === "delay" || nextKind === "http" ? "" : current.language || "node"),
+      language:
+        input.language ??
+        (nextKind === "delay" || nextKind === "http" || nextKind === "filter"
+          ? ""
+          : current.language || "node"),
       delayMs: input.delayMs === undefined ? current.delay_ms : input.delayMs,
       packages: input.packages === undefined ? current.packages : input.packages ? toJson(input.packages) : null,
       env: input.env === undefined ? current.env : input.env ? toJson(input.env) : null,
@@ -410,7 +415,7 @@ export class WorkflowRepo {
           workflow,
           step.name,
           kind,
-          step.language ?? (kind === "delay" ? "" : "node"),
+          step.language ?? (kind === "delay" || kind === "http" || kind === "filter" ? "" : "node"),
           step.code ?? "",
           step.delayMs ?? null,
           step.packages ? toJson(step.packages) : null,
@@ -655,15 +660,20 @@ export class WorkflowRepo {
       this.replaceWorkflowSteps(workflow, snapshot.steps);
       this.upsertWorkflowMeta({
         workflow,
-        description: meta.description,
-        triggers: meta.triggers,
-        timeoutMs: meta.timeoutMs,
-        concurrency: meta.concurrency,
-        maxQueue: meta.maxQueue,
-        syncResponse: meta.syncResponse,
+        ...pickWorkflowMeta({
+          displayName: meta.displayName ?? null,
+          category: meta.category ?? null,
+          description: meta.description ?? null,
+          triggers: meta.triggers ?? [],
+          timeoutMs: meta.timeoutMs ?? null,
+          retries: meta.retries ?? null,
+          concurrency: meta.concurrency ?? null,
+          maxQueue: meta.maxQueue ?? null,
+          syncResponse: meta.syncResponse ?? null,
+          source: meta.source ?? null,
+        }),
         enabled,
         activeVersion: version,
-        source: meta.source ?? null,
       });
       return true;
     });

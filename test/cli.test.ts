@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, test } from "bun:test";
@@ -234,4 +234,56 @@ test("CLI rejects the removed --env flag cleanly", () => {
   const result = cli(["logs", "--env", "development"]);
   assert.equal(result.status, 1);
   assert.match(result.stderr, /--env flag was removed/i);
+});
+
+test("bundle export/import round-trips workflows and store records with conflict policies", () => {
+  const seed = openRuntime();
+  try {
+    seed.store.setKV("smoke", "cli-bundle-key", { n: 1 });
+  } finally {
+    seed.store.close();
+  }
+
+  const out = join(root, "cli-bundle.json");
+  const exported = cli(["bundle", "export", out, "--workflows", "smoke", "--include-stores"]);
+  assert.equal(exported.status, 0, exported.stderr);
+  assert.match(exported.stdout, /\(1 workflow\(s\)\)/);
+  const bundle = JSON.parse(readFileSync(out, "utf8"));
+  assert.equal(bundle.format, "flowkit-bundle");
+  assert.equal(bundle.version, 1);
+  assert.equal(bundle.workflows.length, 1);
+  assert.equal(bundle.workflows[0].name, "smoke");
+  assert.deepEqual(bundle.stores.smoke["cli-bundle-key"], { n: 1 });
+
+  const skipped = cli(["bundle", "import", out]);
+  assert.equal(skipped.status, 0, skipped.stderr);
+  assert.match(skipped.stdout, /imported 0, skipped 1, overwritten 0/);
+
+  const conflict = cli(["bundle", "import", out, "--on-conflict", "error"]);
+  assert.equal(conflict.status, 1);
+  assert.match(conflict.stderr, /already exists/i);
+
+  const copyPath = join(root, "cli-bundle-copy.json");
+  writeFileSync(
+    copyPath,
+    JSON.stringify({
+      ...bundle,
+      workflows: [{ ...bundle.workflows[0], name: "smoke-copy", triggers: [{ type: "manual" }] }],
+      stores: { "cli-store": { imported: true } },
+    }),
+    "utf8"
+  );
+  const imported = cli(["bundle", "import", copyPath, "--on-conflict", "skip"]);
+  assert.equal(imported.status, 0, imported.stderr);
+  assert.match(imported.stdout, /imported 1, skipped 0, overwritten 0/);
+  assert.match(imported.stdout, /store records 1/);
+
+  const verify = openRuntime();
+  try {
+    assert.equal(verify.store.getWorkflowMeta("smoke-copy")?.workflow, "smoke-copy");
+    assert.ok(verify.store.listWorkflowSteps("smoke-copy").length > 0);
+    assert.deepEqual(verify.store.getKV("cli-store", "imported"), true);
+  } finally {
+    verify.store.close();
+  }
 });

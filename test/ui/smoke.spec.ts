@@ -99,6 +99,36 @@ test("creates a workflow, adds a step, edits and saves it, then tests it with lo
   await expect(page.getByTestId("drawer-panel-test")).toContainText("hello from step test");
 });
 
+test("shows the HTTP step method and URL in the builder rail", async ({ page, request }) => {
+  const imported = await request.post("/api/workflows/import", {
+    data: {
+      name: "ui-http-step",
+      triggers: [{ type: "manual" }],
+      steps: [
+        {
+          name: "call_api",
+          kind: "http",
+          code: JSON.stringify({
+            method: "POST",
+            url: "https://example.com/api/items",
+            headers: {},
+            body: "",
+          }),
+        },
+      ],
+    },
+  });
+  expect(imported.status()).toBe(200);
+  try {
+    await openBuilder(page, "ui-http-step");
+    const node = page.locator('[data-testid="step-node"][data-step="call_api"]');
+    await expect(node).toBeVisible();
+    await expect(node.locator(".fkb-step-sub")).toHaveText("HTTP · POST https://example.com/api/items");
+  } finally {
+    await request.delete("/api/workflows/ui-http-step");
+  }
+});
+
 test("toggles Active/Paused, returns 503 for paused webhooks, and still allows manual runs", async ({
   page,
   request,
