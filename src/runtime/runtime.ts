@@ -6,6 +6,7 @@ import { dataDir, workflowsDir } from "./paths.ts";
 import { loadWorkflows } from "./registry.ts";
 import { applyMeta, toSeedStepInputs, workflowFromStore } from "./steps.ts";
 import { Store } from "./store.ts";
+import { pickWorkflowMeta } from "./store/types.ts";
 
 export interface Runtime {
   store: Store;
@@ -414,14 +415,19 @@ export async function loadRuntimeWorkflows(runtime: Runtime): Promise<Workflow[]
       runtime.store.seedWorkflowDefinition(
         {
           workflow: workflow.name,
-          description: workflow.description ?? null,
-          triggers: workflow.triggers,
-          timeoutMs: workflow.timeoutMs ?? null,
-          concurrency: workflow.concurrency ?? null,
-          maxQueue: workflow.maxQueue ?? null,
-          syncResponse: workflow.syncResponse ?? null,
+          ...pickWorkflowMeta({
+            displayName: workflow.displayName ?? null,
+            category: workflow.category ?? null,
+            description: workflow.description ?? null,
+            triggers: workflow.triggers,
+            timeoutMs: workflow.timeoutMs ?? null,
+            retries: workflow.retries ?? null,
+            concurrency: workflow.concurrency ?? null,
+            maxQueue: workflow.maxQueue ?? null,
+            syncResponse: workflow.syncResponse ?? null,
+            source: workflow.source ?? null,
+          }),
           enabled: workflow.enabled !== false,
-          source: workflow.source ?? null,
         },
         toSeedStepInputs(workflow.steps ?? [])
       );

@@ -11,8 +11,24 @@ export interface ProcessResult {
 }
 
 export interface RpcRequest {
-  op: "kv.get" | "kv.set" | "kv.delete" | "kv.keys" | "secret" | "emit" | "log";
+  op:
+    | "kv.get"
+    | "kv.set"
+    | "kv.delete"
+    | "kv.keys"
+    | "kv.incr"
+    | "kv.setIfAbsent"
+    | "kv.mget"
+    | "kv.mset"
+    | "secret"
+    | "emit"
+    | "log";
   key?: string;
+  keys?: string[];
+  entries?: Record<string, unknown>;
+  prefix?: string;
+  ttlMs?: number | null;
+  delta?: number;
   value?: unknown;
   name?: string;
   payload?: unknown;
@@ -184,14 +200,41 @@ export function createRpcHandler(input: CodeRunInput): (req: RpcRequest) => RpcR
           return { ok: true, value: req.key ? input.kv.get(req.key) ?? null : null };
         case "kv.set":
           if (!req.key) return { ok: false, error: "key is required" };
-          input.kv.set(req.key, req.value);
+          input.kv.set(
+            req.key,
+            req.value,
+            req.ttlMs === undefined ? undefined : { ttlMs: req.ttlMs }
+          );
           return { ok: true, value: req.value };
         case "kv.delete":
           if (!req.key) return { ok: false, error: "key is required" };
           input.kv.delete(req.key);
           return { ok: true };
         case "kv.keys":
-          return { ok: true, value: input.kv.keys() };
+          return { ok: true, value: input.kv.keys(req.prefix) };
+        case "kv.incr":
+          if (!req.key) return { ok: false, error: "key is required" };
+          return { ok: true, value: input.kv.incr(req.key, req.delta ?? 1) };
+        case "kv.setIfAbsent":
+          if (!req.key) return { ok: false, error: "key is required" };
+          return {
+            ok: true,
+            value: input.kv.setIfAbsent(
+              req.key,
+              req.value,
+              req.ttlMs === undefined ? undefined : { ttlMs: req.ttlMs }
+            ),
+          };
+        case "kv.mget":
+          return { ok: true, value: input.kv.mget(Array.isArray(req.keys) ? req.keys : []) };
+        case "kv.mset":
+          return {
+            ok: true,
+            value: input.kv.mset(
+              req.entries && typeof req.entries === "object" ? req.entries : {},
+              req.ttlMs === undefined ? undefined : { ttlMs: req.ttlMs }
+            ),
+          };
         case "secret":
           if (!req.name) return { ok: false, error: "secret name is required" };
           return { ok: true, value: input.secretLookup(req.name) };

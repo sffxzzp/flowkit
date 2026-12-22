@@ -40,6 +40,7 @@ async function addStep(kind) {
   }
   const isDelay = kind === "delay";
   const isHttp = kind === "http";
+  const isFilter = kind === "filter";
   const payload = isDelay
     ? { name, kind: "delay", delayMs: 5000, position: stepsOf(wf).length }
     : isHttp
@@ -49,13 +50,20 @@ async function addStep(kind) {
           code: JSON.stringify({ method: "GET", url: "https://httpbin.org/get", headers: {}, body: "" }, null, 2),
           position: stepsOf(wf).length,
         }
-      : {
-          name,
-          kind: "code",
-          language: kind,
-          code: STEP_TEMPLATES[kind] || STEP_TEMPLATES.node,
-          position: stepsOf(wf).length,
-        };
+      : isFilter
+        ? {
+            name,
+            kind: "filter",
+            condition: "steps.trigger.event.allow === true",
+            position: stepsOf(wf).length,
+          }
+        : {
+            name,
+            kind: "code",
+            language: kind,
+            code: STEP_TEMPLATES[kind] || STEP_TEMPLATES.node,
+            position: stepsOf(wf).length,
+          };
   try {
     const updated = await api(`/api/workflows/${encodeURIComponent(wf.name)}/steps`, "POST", payload);
     if (!isCurrentUi(ui, wf.name)) return;

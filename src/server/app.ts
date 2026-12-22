@@ -31,7 +31,9 @@ import { registerDataRoutes } from "./routes/data.ts";
 import { registerEventRoutes } from "./routes/events.ts";
 import { registerRunRoutes } from "./routes/runs.ts";
 import { handleWebhookRequest, registerSystemRoutes } from "./routes/system.ts";
-import { registerWorkflowRoutes } from "./routes/workflows.ts";
+import { registerWorkflowCrudRoutes } from "./routes/workflow-crud.ts";
+import { registerWorkflowStepRoutes } from "./routes/workflow-steps.ts";
+import { registerWorkflowVersionRoutes } from "./routes/workflow-versions.ts";
 
 export type { WebhookRoute } from "./context.ts";
 
@@ -106,7 +108,9 @@ export function startApp(options: AppOptions): {
 
   const router = new Router<RouteRequest>();
   registerSystemRoutes(router);
-  registerWorkflowRoutes(router);
+  registerWorkflowCrudRoutes(router);
+  registerWorkflowVersionRoutes(router);
+  registerWorkflowStepRoutes(router);
   registerRunRoutes(router);
   registerEventRoutes(router);
   registerDataRoutes(router);

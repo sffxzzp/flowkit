@@ -468,9 +468,12 @@ function renderRail() {
       const draft = getDraft(wf.name, step.name);
       const dirty = Boolean(draft && draftDiffers(normalizeStep({ ...step, ...draft }), step));
       const isDelay = step.kind === "delay";
+      const isFilter = step.kind === "filter";
       const subtitle = isDelay
         ? `${t("steps.delay")} · ${fmtDuration(step.delayMs ?? 0)}`
-        : `${step.language || "node"} · ${t("steps.lines", { count: Math.max(1, String(step.code || "").split("\n").length) })}`;
+        : isFilter
+          ? `${t("builder.filterTitle")} · ${String(step.condition || "—").slice(0, 36)}`
+          : `${step.language || "node"} · ${t("steps.lines", { count: Math.max(1, String(step.code || "").split("\n").length) })}`;
       return `<div class="fkb-rail-step-wrap">
         <div class="fkb-rail-step ${selected ? "selected" : ""} ${dirty ? "has-draft" : ""}" data-step="${h(
           step.name
@@ -547,6 +550,7 @@ function renderRail() {
                 ${addStepMenuItem("bash", "SH", "steps.bash")}
                 ${addStepMenuItem("go", "GO", "steps.go")}
                 ${addStepMenuItem("http", "HTTP", "steps.httpOption")}
+                ${addStepMenuItem("filter", "IF", "steps.filterOption")}
                 ${addStepMenuItem("delay", "WAIT", "steps.delayOption")}
               </div>
             </div>`
@@ -617,7 +621,21 @@ function bindRail() {
     addMenu?.classList.toggle("open", builder.ui.addMenuOpen);
     addBtn.setAttribute("aria-expanded", String(builder.ui.addMenuOpen));
     if (builder.ui.addMenuOpen) {
-      addMenu?.scrollIntoView({ block: "nearest", inline: "nearest" });
+      const scroller = addMenu?.closest(".fkb-rail-scroll");
+      const reveal = () => {
+        if (!builder.ui?.addMenuOpen || !addMenu || !scroller) return;
+        const menuRect = addMenu.getBoundingClientRect();
+        const scrollRect = scroller.getBoundingClientRect();
+        const margin = 8;
+        if (menuRect.bottom > scrollRect.bottom - margin) {
+          scroller.scrollTop += menuRect.bottom - (scrollRect.bottom - margin);
+        }
+        if (menuRect.top < scrollRect.top + margin) {
+          scroller.scrollTop -= scrollRect.top + margin - menuRect.top;
+        }
+      };
+      reveal();
+      requestAnimationFrame(reveal);
     }
   });
   addMenu?.addEventListener("click", (event) => {

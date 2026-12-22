@@ -5,6 +5,7 @@ import type { Event } from "../../sdk/types.ts";
 import { globalQueueStats, newEventId, queueSnapshot } from "../../runtime/dispatch.ts";
 import { pruneRuntime, retentionFor } from "../../runtime/maintenance.ts";
 import { dataDir } from "../../runtime/paths.ts";
+import { detectRuntimes } from "../../runtime/runtimes.ts";
 import { cronNextRuns } from "../../runtime/scheduler.ts";
 import { verifyWebhookSignature } from "../auth.ts";
 import type { RouteRequest, ServerContext, WebhookRoute } from "../context.ts";
@@ -42,6 +43,7 @@ export function registerSystemRoutes(router: Router<RouteRequest>): void {
       dbSizeBytes: store.dbSizeBytes(),
       queues: globalQueueStats(),
       sseConnections: ctx.activeStreams.size,
+      runtimes: detectRuntimes(),
     });
   });
 

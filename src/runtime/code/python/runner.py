@@ -65,22 +65,34 @@ class DataStore:
         val = _rpc("kv.get", key=key)
         return default if val is None else val
 
-    def set(self, key, value):
-        _rpc("kv.set", key=key, value=value)
+    def set(self, key, value, ttl_ms=None):
+        _rpc("kv.set", key=key, value=value, ttlMs=ttl_ms)
         return value
 
     def delete(self, key):
         _rpc("kv.delete", key=key)
 
-    def keys(self):
-        return _rpc("kv.keys") or []
+    def keys(self, prefix=None):
+        return _rpc("kv.keys", prefix=prefix) or []
+
+    def incr(self, key, delta=1):
+        return _rpc("kv.incr", key=key, delta=delta)
+
+    def set_if_absent(self, key, value, ttl_ms=None):
+        return bool(_rpc("kv.setIfAbsent", key=key, value=value, ttlMs=ttl_ms))
+
+    def mget(self, keys):
+        return _rpc("kv.mget", keys=list(keys)) or {}
+
+    def mset(self, entries, ttl_ms=None):
+        return _rpc("kv.mset", entries=dict(entries), ttlMs=ttl_ms)
 
     def has(self, key):
         return key in self.keys()
 
     def __getitem__(self, key):
         val = _rpc("kv.get", key=key)
-        if val is None:
+        if val is None and not self.has(key):
             raise KeyError(key)
         return val
 

@@ -99,11 +99,25 @@ async function pythonInterpreter(
   const stdlib = await stdlibModules(system);
   const declared = declaredPackages(source, input.packages);
   const imports = await detectImportsAst(system, codePath, source);
-  const detected = imports
-    .filter((name) => !stdlib.has(name))
-    .map((name) => PACKAGE_ALIASES[name] ?? name);
+  const origins = new Map<string, string[]>();
+  const addOrigin = (pkg: string, origin: string): void => {
+    if (!pkg) return;
+    const list = origins.get(pkg) ?? [];
+    if (!list.includes(origin)) list.push(origin);
+    origins.set(pkg, list);
+  };
+  for (const name of declared) addOrigin(name, "declared");
+  for (const raw of imports) {
+    if (stdlib.has(raw)) continue;
+    const pkg = PACKAGE_ALIASES[raw] ?? raw;
+    addOrigin(pkg, raw === pkg ? `import ${raw}` : `import ${raw} -> ${pkg}`);
+  }
+  const describePackage = (pkg: string): string => {
+    const origin = origins.get(pkg);
+    return origin?.length ? `${pkg} (${origin.join(", ")})` : pkg;
+  };
 
-  const packages = [...new Set([...declared, ...detected])].filter(Boolean);
+  const packages = [...origins.keys()].filter(Boolean);
   if (packages.length === 0) return system;
 
   return withLock("python-venv", async () => {
@@ -132,7 +146,7 @@ async function pythonInterpreter(
     const missing = packages.filter((name) => !installed.has(name));
     if (missing.length === 0) return python;
 
-    input.log(`installing PyPI packages: ${missing.join(", ")}`);
+    input.log(`installing PyPI packages: ${missing.map(describePackage).join(", ")}`);
     const install = await runProcess(python, ["-m", "pip", "install", "--quiet", ...missing], {
       cwd: dataDir(),
       env: process.env,
@@ -140,7 +154,10 @@ async function pythonInterpreter(
       signal: input.signal,
     });
     if (install.code !== 0) {
-      input.log(`pip install failed: ${install.stderr.trim().slice(0, 800)}`, "error");
+      input.log(
+        `pip install failed for ${missing.map(describePackage).join(", ")}: ${install.stderr.trim().slice(0, 800)}`,
+        "error"
+      );
       return python;
     }
     if (install.stderr.trim()) input.log(install.stderr.trim().slice(0, 800), "warn");

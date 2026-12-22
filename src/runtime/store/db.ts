@@ -120,6 +120,7 @@ CREATE TABLE IF NOT EXISTS kv (
   key TEXT NOT NULL,
   value TEXT NOT NULL,
   updated_at TEXT NOT NULL,
+  expires_at TEXT,
   PRIMARY KEY (namespace, key)
 );
 
@@ -204,6 +205,9 @@ export class StoreDb {
     const kvCols = this.columns("kv");
     if (kvCols.has("workflow")) {
       this.db.exec("ALTER TABLE kv RENAME COLUMN workflow TO namespace");
+    }
+    if (!this.columns("kv").has("expires_at")) {
+      this.db.exec("ALTER TABLE kv ADD COLUMN expires_at TEXT");
     }
 
     const stepCols = this.columns("workflow_steps");
@@ -316,7 +320,7 @@ export class StoreDb {
       `);
     }
 
-    this.db.exec("PRAGMA user_version = 3;");
+    this.db.exec("PRAGMA user_version = 4;");
   }
 
   transaction<T>(fn: () => T): T {

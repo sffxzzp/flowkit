@@ -35,6 +35,7 @@ export interface PruneSummary {
   events: number;
   versions: number;
   idempotency: number;
+  kv: number;
   dbSizeBytes: number;
 }
 
@@ -68,15 +69,23 @@ export function startMaintenance(
     let summary: PruneSummary;
     try {
       summary = pruneRuntime(runtime);
-      if (summary.runs || summary.events || summary.versions || summary.idempotency) {
+      if (summary.runs || summary.events || summary.versions || summary.idempotency || summary.kv) {
         log(
           `[maintenance] pruned ${summary.runs} runs, ${summary.events} events, ` +
-            `${summary.versions} versions, ${summary.idempotency} idempotency keys`
+            `${summary.versions} versions, ${summary.idempotency} idempotency keys, ` +
+            `${summary.kv} expired kv rows`
         );
       }
     } catch (err) {
       log(`[maintenance] ${err instanceof Error ? err.message : String(err)}`);
-      summary = { runs: 0, events: 0, versions: 0, idempotency: 0, dbSizeBytes: runtime.store.dbSizeBytes() };
+      summary = {
+        runs: 0,
+        events: 0,
+        versions: 0,
+        idempotency: 0,
+        kv: 0,
+        dbSizeBytes: runtime.store.dbSizeBytes(),
+      };
     }
     return summary;
   };

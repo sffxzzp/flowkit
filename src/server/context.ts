@@ -110,7 +110,10 @@ export function createServerContext(options: {
       return (workflow.steps ?? []).map((step) => ({
         name: step.name,
         kind: step.kind ?? "code",
-        language: step.kind === "delay" || step.kind === "http" ? "" : step.language ?? "node",
+        language:
+          step.kind === "delay" || step.kind === "http" || step.kind === "filter"
+            ? ""
+            : step.language ?? "node",
         code: step.code ?? "",
         delayMs: step.kind === "delay" ? step.delayMs ?? 0 : null,
         packages: step.packages ?? null,
@@ -474,7 +477,14 @@ export function stepInput(body: Record<string, unknown>): {
   continueOnError?: boolean;
 } {
   const out: ReturnType<typeof stepInput> = {};
-  if (body.kind === "code" || body.kind === "delay" || body.kind === "http") out.kind = body.kind;
+  if (
+    body.kind === "code" ||
+    body.kind === "delay" ||
+    body.kind === "http" ||
+    body.kind === "filter"
+  ) {
+    out.kind = body.kind;
+  }
   if (typeof body.code === "string") out.code = body.code;
   if (typeof body.language === "string") {
     if (body.language !== "") normalizeLanguage(body.language);

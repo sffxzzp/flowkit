@@ -227,18 +227,8 @@ function renderDiffHtml(diff, baseVersion, activeVersion) {
       const status = stepDiff.status || "changed";
       const changedStep = before || after;
       const lang = changedStep?.kind === "delay" ? "WAIT" : langShort(changedStep?.language, changedStep?.kind);
-      const oldCode =
-        before == null
-          ? ""
-          : before.kind === "delay"
-            ? `delayMs: ${before.delayMs ?? 0}${before.condition ? `\ncondition: ${before.condition}` : ""}`
-            : before.code || "";
-      const newCode =
-        after == null
-          ? ""
-          : after.kind === "delay"
-            ? `delayMs: ${after.delayMs ?? 0}${after.condition ? `\ncondition: ${after.condition}` : ""}`
-            : after.code || "";
+      const oldCode = before == null ? "" : stepDiffSummary(before);
+      const newCode = after == null ? "" : stepDiffSummary(after);
       const expandable = oldCode || newCode;
       return `<div class="fkb-diff-row" data-diff-step="${h(stepDiff.name)}" data-diff-status="${h(status)}">
         <div class="fkb-diff-row-head">
@@ -288,6 +278,34 @@ function renderDiffHtml(diff, baseVersion, activeVersion) {
     <div class="fkb-diff-base">${h(baseLabel)}${diff.reordered ? ` · ${h(t("versions.reordered"))}` : ""}</div>
     ${stepHtml || (metaDiffs.length ? "" : `<div class="fkb-empty-mini">${h(t("versions.noMetaChanges"))}</div>`)}
     ${metaHtml}`;
+}
+
+function stepDiffSummary(step) {
+  if (step.kind === "delay") {
+    return `delayMs: ${step.delayMs ?? 0}${step.condition ? `\ncondition: ${step.condition}` : ""}`;
+  }
+  if (step.kind === "filter") {
+    return `condition: ${step.condition ?? ""}`;
+  }
+  if (step.kind === "http") {
+    let cfg = {};
+    try {
+      cfg = JSON.parse(step.code || "{}");
+    } catch {
+      cfg = {};
+    }
+    const lines = [`${String(cfg.method || "GET").toUpperCase()} ${cfg.url || ""}`];
+    if (cfg.query && Object.keys(cfg.query).length) lines.push(`query: ${JSON.stringify(cfg.query)}`);
+    if (cfg.headers && Object.keys(cfg.headers).length) lines.push(`headers: ${JSON.stringify(cfg.headers)}`);
+    if (cfg.body) lines.push(`body: ${cfg.body}`);
+    if (cfg.failOnError === false) lines.push("failOnError: false");
+    if (step.condition) lines.push(`condition: ${step.condition}`);
+    if (step.retries != null) lines.push(`retries: ${step.retries}`);
+    if (step.timeoutMs != null) lines.push(`timeoutMs: ${step.timeoutMs}`);
+    if (step.continueOnError) lines.push("continueOnError: true");
+    return lines.join("\n");
+  }
+  return step.code || "";
 }
 
 function versionRowHtml(version) {

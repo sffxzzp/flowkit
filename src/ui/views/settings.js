@@ -9,7 +9,12 @@ import {
 } from "../lib/dom.js";
 
 export async function renderSettings() {
-  const settings = await api("/api/settings");
+  const [settings, health] = await Promise.all([
+    api("/api/settings"),
+    api("/api/health").catch(() => ({})),
+  ]);
+  const runtimes = health?.runtimes || {};
+  const runtimeLabels = { node: "Node / Bun", python: "Python", bash: "Bash", go: "Go" };
   topbarTitle(
     t("settings.title"),
     `<a href="#/">${h(t("settings.crumb"))}</a><span class="sep">/</span><span>${h(t("settings.title"))}</span>`
@@ -26,6 +31,7 @@ export async function renderSettings() {
           <div class="field">
             <label for="set-webhook">${h(t("settings.failureWebhook"))}</label>
             <input id="set-webhook" data-testid="settings-error-webhook" type="url" placeholder="${h(t("settings.failureWebhookPlaceholder"))}" value="${h(settings.error_webhook || "")}">
+            <div class="hint">${h(t("settings.failureWebhookPlatforms"))}</div>
           </div>
           <div class="field-row">
             <div class="field">
@@ -86,6 +92,19 @@ export async function renderSettings() {
       <div class="card">
         <div class="card-head"><h2>${h(t("settings.runtime"))}</h2></div>
         <div class="card-body" style="display:flex;flex-direction:column;gap:12px">
+          <div class="section-label">${h(t("settings.runtimes"))}</div>
+          <div class="pill-row" data-testid="runtime-status">
+            ${["node", "python", "bash", "go"]
+              .map((key) => {
+                const info = runtimes[key];
+                const ok = info?.available === true;
+                return `<span class="badge ${ok ? "green" : "gray"}" data-runtime="${h(key)}" data-available="${ok}" title="${h(info?.version || "")}">${h(runtimeLabels[key])} · ${h(
+                  ok ? info?.version || t("common.online") : t("settings.runtimeMissing")
+                )}</span>`;
+              })
+              .join("")}
+          </div>
+          <div class="hint">${h(t("settings.runtimesHint"))}</div>
           <div class="runtime-links">
             <a class="btn" href="/api/openapi.json" target="_blank" rel="noopener">${h(t("settings.openapi"))}</a>
             <a class="btn" href="/metrics" target="_blank" rel="noopener">${h(t("settings.metrics"))}</a>
@@ -148,16 +167,18 @@ export async function renderSettings() {
               events: acc.events + Number(entry.events ?? 0),
               versions: acc.versions + Number(entry.versions ?? 0),
               idempotency: acc.idempotency + Number(entry.idempotency ?? 0),
+              kv: acc.kv + Number(entry.kv ?? 0),
             }),
-            { runs: 0, events: 0, versions: 0, idempotency: 0 }
+            { runs: 0, events: 0, versions: 0, idempotency: 0, kv: 0 }
           )
         : {
             runs: Number(raw?.runs ?? 0),
             events: Number(raw?.events ?? 0),
             versions: Number(raw?.versions ?? 0),
             idempotency: Number(raw?.idempotency ?? 0),
+            kv: Number(raw?.kv ?? 0),
           };
-      const changed = summary.runs + summary.events + summary.versions + summary.idempotency;
+      const changed = summary.runs + summary.events + summary.versions + summary.idempotency + summary.kv;
       toast(
         changed
           ? t("settings.pruned", {
@@ -165,6 +186,7 @@ export async function renderSettings() {
               events: summary.events,
               versions: summary.versions,
               idempotency: summary.idempotency,
+              kv: summary.kv,
             })
           : t("settings.pruneNothing")
       );

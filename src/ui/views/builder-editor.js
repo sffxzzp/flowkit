@@ -73,6 +73,7 @@ function renderStepWorkbench(host, step) {
   state.selectedStep = step.name;
   const isDelay = builder.ui.currentDraft.kind === "delay";
   const isHttp = builder.ui.currentDraft.kind === "http";
+  const isFilter = builder.ui.currentDraft.kind === "filter";
   const dirty = draftDiffers(builder.ui.currentDraft, step);
   const tab = builder.ui.tab || DEFAULT_TAB;
 
@@ -87,7 +88,7 @@ function renderStepWorkbench(host, step) {
         )}" aria-label="${h(t("builder.stepName"))}" ${editable ? "" : "disabled"} autocomplete="off" spellcheck="false" />
       </div>
       ${
-        isDelay || isHttp
+        isDelay || isHttp || isFilter
           ? ""
           : `<select class="fkb-select fkb-lang-select" data-testid="step-language-select" aria-label="${h(
               t("builder.stepType")
@@ -122,8 +123,8 @@ function renderStepWorkbench(host, step) {
     <div class="fkb-tabs" role="tablist">
       <button type="button" class="fkb-tab ${tab === "code" ? "active" : ""}" role="tab" aria-selected="${
         tab === "code"
-      }" data-tab="code" data-testid="step-tab-code"><span class="fkb-tab-ico">${isHttp ? "⇄" : "▤"}</span>${h(
-        isHttp ? t("builder.httpTab") : t("builder.codeTab")
+      }" data-tab="code" data-testid="step-tab-code"><span class="fkb-tab-ico">${isHttp ? "⇄" : isFilter ? "IF" : "▤"}</span>${h(
+        isHttp ? t("builder.httpTab") : isFilter ? t("builder.filterTitle") : t("builder.codeTab")
       )}</button>
       <button type="button" class="fkb-tab ${tab === "config" ? "active" : ""}" role="tab" aria-selected="${
         tab === "config"
@@ -141,7 +142,9 @@ function renderStepWorkbench(host, step) {
             ? delayEditorHtml(builder.ui.currentDraft, editable)
             : isHttp
               ? httpEditorHtml(builder.ui.currentDraft, editable)
-              : `<div class="fkb-editor-stage"><div class="editor fkb-editor"><textarea id="step-code" data-testid="step-code" spellcheck="false" wrap="off" placeholder="${h(
+              : isFilter
+                ? filterEditorHtml(builder.ui.currentDraft, editable)
+                : `<div class="fkb-editor-stage"><div class="editor fkb-editor"><textarea id="step-code" data-testid="step-code" spellcheck="false" wrap="off" placeholder="${h(
                   t("builder.codePlaceholder")
                 )}" ${editable ? "" : "disabled"}>${h(builder.ui.currentDraft.code)}</textarea></div></div>`
         }
@@ -156,7 +159,7 @@ function renderStepWorkbench(host, step) {
 
   bindStepWorkbench(host, step);
 
-  if (!isDelay && !isHttp) {
+  if (!isDelay && !isHttp && !isFilter) {
     const textarea = $("#step-code", host);
     if (textarea) {
       textarea.addEventListener("input", () => {
@@ -250,11 +253,36 @@ function parseHttpDraft(raw) {
         parsed.headers && typeof parsed.headers === "object" && !Array.isArray(parsed.headers)
           ? parsed.headers
           : {},
+      query:
+        parsed.query && typeof parsed.query === "object" && !Array.isArray(parsed.query)
+          ? parsed.query
+          : {},
       body: typeof parsed.body === "string" ? parsed.body : "",
+      failOnError: parsed.failOnError !== false,
     };
   } catch {
-    return { method: "GET", url: "", headers: {}, body: "" };
+    return { method: "GET", url: "", headers: {}, query: {}, body: "", failOnError: true };
   }
+}
+
+function filterEditorHtml(draft, editable) {
+  const disabled = editable ? "" : "disabled";
+  return `
+    <div class="fkb-http-card" data-testid="filter-step-editor">
+      <div class="fkb-delay-head">
+        <div class="fkb-delay-ico" aria-hidden="true">IF</div>
+        <div>
+          <div class="fkb-delay-title">${h(t("builder.filterTitle"))}</div>
+          <div class="fkb-delay-sub">${h(t("builder.filterHint"))}</div>
+        </div>
+      </div>
+      <div class="fkb-field">
+        <label for="fkb-filter-condition">${h(t("builder.filterExpression"))}</label>
+        <textarea id="fkb-filter-condition" class="fkb-input mono" rows="4" data-filter-field="condition" data-testid="filter-condition" spellcheck="false" placeholder="${h(
+          t("builder.conditionPlaceholder")
+        )}" ${disabled}>${h(draft.condition)}</textarea>
+      </div>
+    </div>`;
 }
 
 function httpEditorHtml(draft, editable) {
@@ -262,6 +290,7 @@ function httpEditorHtml(draft, editable) {
   const disabled = editable ? "" : "disabled";
   const methods = ["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD"];
   const headersJson = Object.keys(cfg.headers).length ? JSON.stringify(cfg.headers, null, 2) : "{}";
+  const queryJson = Object.keys(cfg.query).length ? JSON.stringify(cfg.query, null, 2) : "{}";
   return `
     <div class="fkb-http-card" data-testid="http-step-editor">
       <div class="fkb-delay-head">
@@ -282,15 +311,25 @@ function httpEditorHtml(draft, editable) {
         <textarea id="fkb-http-headers" class="fkb-input" rows="4" data-http-field="headers" data-testid="http-headers" spellcheck="false" ${disabled}>${h(headersJson)}</textarea>
       </div>
       <div class="fkb-field">
+        <label for="fkb-http-query">${h(t("builder.httpQuery"))}</label>
+        <textarea id="fkb-http-query" class="fkb-input" rows="3" data-http-field="query" data-testid="http-query" spellcheck="false" ${disabled}>${h(queryJson)}</textarea>
+      </div>
+      <div class="fkb-field">
         <label for="fkb-http-body">${h(t("builder.httpBody"))}</label>
         <textarea id="fkb-http-body" class="fkb-input" rows="6" data-http-field="body" data-testid="http-body" spellcheck="false" placeholder='{"hello": "world"}' ${disabled}>${h(cfg.body)}</textarea>
       </div>
+      <label class="fkb-check-row">
+        <input type="checkbox" data-http-field="failOnError" data-testid="http-fail-on-error" ${cfg.failOnError ? "checked" : ""} ${disabled} />
+        <span>${h(t("builder.httpFailOnError"))}</span>
+      </label>
+      <div class="fkb-hint">${h(t("builder.httpFailOnErrorHint"))}</div>
     </div>`;
 }
 
 function configTabHtml(step, draft, editable) {
   const disabled = editable ? "" : "disabled";
   const isDelay = draft.kind === "delay";
+  const isFilter = draft.kind === "filter";
   const packagesHtml = (draft.packages || [])
     .map(
       (pkg) => `<span class="fkb-tag">${h(pkg)}<button type="button" data-remove-package="${h(pkg)}" aria-label="${h(
@@ -326,7 +365,7 @@ function configTabHtml(step, draft, editable) {
         <input class="fkb-input" data-testid="config-condition" data-config-field="condition" type="text" value="${h(
           draft.condition
         )}" placeholder="${h(t("builder.conditionPlaceholder"))}" ${disabled} />
-        <div class="fkb-hint">${h(t("builder.conditionHint"))}</div>
+        <div class="fkb-hint">${h(isFilter ? t("builder.filterHint") : t("builder.conditionHint"))}</div>
       </div>
       ${
         isDelay
@@ -335,7 +374,7 @@ function configTabHtml(step, draft, editable) {
       }
     </div>
     ${
-      isDelay
+      isDelay || isFilter
         ? ""
         : `<div class="fkb-config-section">
             <div class="fkb-config-section-head"><span class="fkb-config-section-title">${h(
@@ -513,6 +552,7 @@ function bindStepWorkbench(host, step) {
   // Delay controls
   if (step.kind === "delay" || builder.ui.currentDraft?.kind === "delay") bindDelayControls(host);
   if (step.kind === "http" || builder.ui.currentDraft?.kind === "http") bindHttpControls(host);
+  if (step.kind === "filter" || builder.ui.currentDraft?.kind === "filter") bindFilterControls(host);
 
   // Inputs tree actions
   const inputsPanel = $("#fkb-inputs-panel", host);
@@ -624,13 +664,26 @@ function bindDelayControls(host) {
   });
 }
 
+function bindFilterControls(host) {
+  const editable = isEditable();
+  if (!editable) return;
+  host.querySelectorAll("[data-filter-field]").forEach((field) => {
+    field.addEventListener("input", () => {
+      if (!builder.ui) return;
+      updateCurrentDraft({ kind: "filter", condition: field.value, language: "", code: "" });
+    });
+  });
+}
+
 function bindHttpControls(host) {
   const editable = isEditable();
   if (!editable) return;
   const methodEl = $("[data-testid='http-method']", host);
   const urlEl = $("[data-testid='http-url']", host);
   const headersEl = $("[data-testid='http-headers']", host);
+  const queryEl = $("[data-testid='http-query']", host);
   const bodyEl = $("[data-testid='http-body']", host);
+  const failEl = $("[data-testid='http-fail-on-error']", host);
   const sync = () => {
     if (!builder.ui) return;
     let headers = {};
@@ -649,23 +702,42 @@ function bindHttpControls(host) {
     } else {
       headersEl?.classList.remove("is-invalid");
     }
-    const nextCode = JSON.stringify(
-      {
-        method: String(methodEl?.value || "GET").toUpperCase(),
-        url: String(urlEl?.value || "").trim(),
-        headers,
-        body: String(bodyEl?.value || ""),
-      },
-      null,
-      2
-    );
+    let query = {};
+    const rawQuery = String(queryEl?.value || "").trim();
+    if (rawQuery) {
+      try {
+        const parsed = JSON.parse(rawQuery);
+        if (parsed && typeof parsed === "object" && !Array.isArray(parsed)) {
+          query = parsed;
+          queryEl?.classList.remove("is-invalid");
+        } else {
+          throw new Error("query must be an object");
+        }
+      } catch {
+        queryEl?.classList.add("is-invalid");
+        return;
+      }
+    } else {
+      queryEl?.classList.remove("is-invalid");
+    }
+    const config = {
+      method: String(methodEl?.value || "GET").toUpperCase(),
+      url: String(urlEl?.value || "").trim(),
+      headers,
+      query,
+      body: String(bodyEl?.value || ""),
+    };
+    if (failEl && !failEl.checked) config.failOnError = false;
+    const nextCode = JSON.stringify(config, null, 2);
     builder.ui.currentDraftCode = nextCode;
     updateCurrentDraft({ kind: "http", language: "", code: nextCode });
   };
   methodEl?.addEventListener("change", sync);
   urlEl?.addEventListener("input", sync);
   headersEl?.addEventListener("input", sync);
+  queryEl?.addEventListener("input", sync);
   bodyEl?.addEventListener("input", sync);
+  failEl?.addEventListener("change", sync);
 }
 
 function switchTab(tab) {
@@ -758,7 +830,14 @@ async function saveCurrentStep() {
             condition: draft.condition ? draft.condition : null,
             continueOnError: Boolean(draft.continueOnError),
           }
-        : {
+        : draft.kind === "filter"
+          ? {
+              name: newName,
+              kind: "filter",
+              language: "",
+              condition: draft.condition ? draft.condition : null,
+            }
+          : {
             name: newName,
             kind: "code",
             language: draft.language || "node",

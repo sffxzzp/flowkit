@@ -239,6 +239,7 @@ async function loadStoreEntries() {
       <td data-label="${h(t("stores.colKey"))}"><span class="mono cell-main">${h(entry.key)}</span></td>
       <td data-label="${h(t("stores.colValue"))}"><span class="kv-value">${h(JSON.stringify(entry.value))}</span></td>
       <td data-label="${h(t("stores.colUpdated"))}">${h(fmtTime(entry.updatedAt))}</td>
+      <td data-label="${h(t("stores.colExpires"))}">${h(fmtRemaining(entry.expiresAt))}</td>
       <td style="text-align:right;white-space:nowrap">
         <button type="button" class="btn xs" data-kv-edit="${h(entry.key)}">${h(t("common.edit"))}</button>
         <button type="button" class="btn xs danger" data-kv-delete="${h(entry.key)}">${h(t("common.delete"))}</button>
@@ -247,8 +248,8 @@ async function loadStoreEntries() {
     )
     .join("");
   table.innerHTML = `<table class="rtable">
-    <thead><tr><th>${h(t("stores.colKey"))}</th><th>${h(t("stores.colValue"))}</th><th>${h(t("stores.colUpdated"))}</th><th></th></tr></thead>
-    <tbody>${rows || `<tr><td colspan="4" class="empty">${h(t("stores.noRecords"))}</td></tr>`}</tbody>
+    <thead><tr><th>${h(t("stores.colKey"))}</th><th>${h(t("stores.colValue"))}</th><th>${h(t("stores.colUpdated"))}</th><th>${h(t("stores.colExpires"))}</th><th></th></tr></thead>
+    <tbody>${rows || `<tr><td colspan="5" class="empty">${h(t("stores.noRecords"))}</td></tr>`}</tbody>
   </table>`;
 
   const pager = document.getElementById("store-pager");
@@ -293,14 +294,33 @@ async function loadStoreEntries() {
   });
 }
 
+function fmtRemaining(iso) {
+  if (!iso) return t("stores.neverExpires");
+  const ms = new Date(iso).getTime() - Date.now();
+  if (!Number.isFinite(ms)) return "—";
+  if (ms <= 0) return t("stores.expired");
+  const totalSec = Math.round(ms / 1000);
+  if (totalSec < 60) return `${totalSec}s`;
+  if (totalSec < 3600) return `${Math.floor(totalSec / 60)}m`;
+  if (totalSec < 86400) {
+    return `${Math.floor(totalSec / 3600)}h ${Math.floor((totalSec % 3600) / 60)}m`;
+  }
+  return `${Math.floor(totalSec / 86400)}d ${Math.floor((totalSec % 86400) / 3600)}h`;
+}
+
 async function openKvEditor(namespace, key) {
   let current = "";
+  let ttlSeconds = "";
   if (key != null) {
     try {
       const entry = await api(
         `/api/kv/entry?namespace=${encodeURIComponent(namespace)}&key=${encodeURIComponent(key)}`
       );
       current = JSON.stringify(entry.value, null, 2);
+      if (entry.expiresAt) {
+        const remaining = Math.ceil((new Date(entry.expiresAt).getTime() - Date.now()) / 1000);
+        ttlSeconds = String(Math.max(1, remaining));
+      }
     } catch {
       current = "";
     }
@@ -314,6 +334,11 @@ async function openKvEditor(namespace, key) {
     <div class="field">
       <label for="kv-value">${h(t("stores.value"))}</label>
       <textarea id="kv-value" class="mono" rows="10" spellcheck="false">${h(current || "null")}</textarea>
+    </div>
+    <div class="field">
+      <label for="kv-ttl">${h(t("stores.ttlLabel"))}</label>
+      <input id="kv-ttl" data-testid="kv-ttl" type="number" min="0" step="1" value="${h(ttlSeconds)}" placeholder="${h(t("stores.ttlPlaceholder"))}">
+      <div class="hint">${h(t("stores.ttlHint"))}</div>
     </div>
     <div class="hint">${h(t("stores.valueHint"))}</div>`,
     [
@@ -331,7 +356,16 @@ async function openKvEditor(namespace, key) {
           } catch {
             throw new Error(t("stores.invalidValue"));
           }
-          await api("/api/kv", "PUT", { namespace, key: savedKey, value });
+          const ttlRaw = String(document.getElementById("kv-ttl").value || "").trim();
+          let ttlMs = null;
+          if (ttlRaw) {
+            const seconds = Number(ttlRaw);
+            if (!Number.isFinite(seconds) || seconds < 0) {
+              throw new Error(t("common.invalidNumber"));
+            }
+            ttlMs = Math.round(seconds * 1000);
+          }
+          await api("/api/kv", "PUT", { namespace, key: savedKey, value, ttlMs });
         },
       },
     ]

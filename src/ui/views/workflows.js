@@ -7,6 +7,7 @@ import {
 import {
   confirmDialog,
   copyText,
+  download,
   fmtDuration,
   h,
   openDialog,
@@ -60,6 +61,7 @@ export async function renderWorkflows() {
   );
   actions.innerHTML = `
     <input class="search" id="wf-query" data-testid="workflow-search" type="search" placeholder="${h(t("workflows.searchPlaceholder"))}" value="${h(state.wfQuery)}" autocomplete="off">
+    <button type="button" class="btn" id="wf-export-bundle" data-testid="export-bundle" title="${h(t("workflows.bundleExportHint"))}">${h(t("workflows.exportBundle"))}</button>
     <button type="button" class="btn" id="wf-import" data-testid="import-workflow" title="${h(t("workflows.importHint"))}">${h(t("workflows.import"))}</button>
     <button type="button" class="btn primary" id="wf-new" data-testid="new-workflow">+ ${h(t("workflows.new"))}</button>
   `;
@@ -82,6 +84,7 @@ export async function renderWorkflows() {
     paintWorkflowGrid();
   });
   document.getElementById("wf-new")?.addEventListener("click", () => void openNewWorkflow());
+  document.getElementById("wf-export-bundle")?.addEventListener("click", () => void openExportBundleDialog());
   document.getElementById("wf-import")?.addEventListener("click", () => {
     document.getElementById("wf-import-file")?.click();
   });
@@ -584,6 +587,102 @@ async function openNewWorkflow() {
   }
 }
 
+async function openExportBundleDialog() {
+  const choices = (state.workflows || []).filter((wf) => wf.declarative !== false);
+  if (choices.length === 0) {
+    toast(t("workflows.bundleNoWorkflows"), "err");
+    return;
+  }
+  let exported = null;
+  const body = `
+    <div class="hint" style="margin-bottom:10px">${h(t("workflows.bundleExportHint"))}</div>
+    <div class="field">
+      <div style="display:flex;flex-direction:column;gap:8px;max-height:260px;overflow:auto">
+        ${choices
+          .map(
+            (wf) => `<label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+              <input type="checkbox" data-export-workflow value="${h(wf.name)}" checked>
+              <span>${h(wf.displayName || wf.name)}${wf.displayName ? ` <span class="mono" style="opacity:.65">${h(wf.name)}</span>` : ""}</span>
+            </label>`
+          )
+          .join("")}
+      </div>
+    </div>
+    <label style="display:flex;align-items:center;gap:8px;cursor:pointer">
+      <input type="checkbox" id="bundle-include-stores" data-testid="bundle-include-stores" checked>
+      <span>${h(t("workflows.bundleIncludeStores"))}</span>
+    </label>`;
+  const result = await openDialog(
+    t("workflows.bundleExportTitle"),
+    body,
+    [
+      { label: t("common.cancel"), value: "cancel" },
+      {
+        label: t("common.export"),
+        value: "ok",
+        variant: "primary",
+        testid: "bundle-export-confirm",
+        onClick: async () => {
+          const names = [...document.querySelectorAll("[data-export-workflow]:checked")].map(
+            (input) => input.value
+          );
+          if (names.length === 0) throw new Error(t("workflows.bundleNoWorkflows"));
+          const params = new URLSearchParams({ names: names.join(",") });
+          if (document.getElementById("bundle-include-stores")?.checked) {
+            params.set("includeStores", "1");
+          }
+          exported = await api(`/api/workflows/bundle?${params.toString()}`);
+        },
+      },
+    ],
+    { testid: "bundle-export-dialog" }
+  );
+  if (result === "ok" && exported) {
+    download("flowkit-bundle.json", JSON.stringify(exported, null, 2), "application/json");
+    toast(t("workflows.bundleExported"), "ok");
+  }
+}
+
+async function importBundleFile(bundle) {
+  let onConflict = "skip";
+  const result = await openDialog(
+    t("workflows.bundleImportTitle"),
+    `<div class="hint" style="margin-bottom:10px">${h(t("workflows.bundleImportHint"))}</div>
+     <div class="field">
+       <label for="bundle-conflict">${h(t("workflows.bundleConflict"))}</label>
+       <select id="bundle-conflict" data-testid="bundle-conflict">
+         <option value="skip">${h(t("workflows.bundleConflictSkip"))}</option>
+         <option value="overwrite">${h(t("workflows.bundleConflictOverwrite"))}</option>
+         <option value="error">${h(t("workflows.bundleConflictError"))}</option>
+       </select>
+     </div>`,
+    [
+      { label: t("common.cancel"), value: "cancel" },
+      {
+        label: t("workflows.bundleImportConfirm"),
+        value: "ok",
+        variant: "primary",
+        testid: "bundle-import-confirm",
+        onClick: async () => {
+          onConflict = document.getElementById("bundle-conflict")?.value || "skip";
+        },
+      },
+    ],
+    { testid: "bundle-import-dialog" }
+  );
+  if (result !== "ok") return;
+  const res = await api("/api/workflows/bundle/import", "POST", { ...bundle, onConflict });
+  toast(
+    t("workflows.bundleImported", {
+      imported: res?.imported ?? 0,
+      skipped: res?.skipped ?? 0,
+      overwritten: res?.overwritten ?? 0,
+    }),
+    "ok"
+  );
+  await renderWorkflows();
+}
+
 async function importWorkflowFile(file) {
   try {
     const content = await file.text();
@@ -595,6 +694,10 @@ async function importWorkflowFile(file) {
         parsed = JSON.parse(content);
       } catch {
         throw new Error(t("builder.invalidJson"));
+      }
+      if (parsed && typeof parsed === "object" && parsed.format === "flowkit-bundle") {
+        await importBundleFile(parsed);
+        return;
       }
       if (parsed && typeof parsed === "object" && Array.isArray(parsed.steps)) {
         payload = parsed;

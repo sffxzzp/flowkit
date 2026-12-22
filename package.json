@@ -15,6 +15,8 @@
     "logs": "bun src/cli.ts logs",
     "show": "bun src/cli.ts show",
     "typecheck": "tsc --noEmit",
+    "check:ui": "node scripts/check-ui.mjs",
+    "check:i18n": "node scripts/check-i18n.mjs",
     "test": "bun test test/*.test.ts",
     "test:ui": "playwright test -c test/ui/playwright.config.ts",
     "build:ui": "bun build src/ui/editor-src.js --minify --format=iife --outfile=src/ui/vendor/codemirror.js"

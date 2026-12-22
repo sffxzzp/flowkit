@@ -296,7 +296,7 @@ export class RunRepo {
     maxRunsPerWorkflow?: number;
     maxVersionsPerWorkflow?: number;
     now?: Date;
-  } = {}): { runs: number; events: number; versions: number; idempotency: number } {
+  } = {}): { runs: number; events: number; versions: number; idempotency: number; kv: number } {
     const now = options.now ?? new Date();
     const days = Math.max(0, options.retentionDays ?? 30);
     const maxRuns = Math.max(1, options.maxRunsPerWorkflow ?? 500);
@@ -349,7 +349,12 @@ export class RunRepo {
       const idempotency = Number(
         this.db.query("DELETE FROM idempotency_keys WHERE created_at < ?").run(cutoff).changes
       );
-      return { runs, events, versions, idempotency };
+      const kv = Number(
+        this.db
+          .query("DELETE FROM kv WHERE expires_at IS NOT NULL AND expires_at <= ?")
+          .run(now.toISOString()).changes
+      );
+      return { runs, events, versions, idempotency, kv };
     });
   }
 

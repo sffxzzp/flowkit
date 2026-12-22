@@ -119,14 +119,26 @@ async function main(): Promise<void> {
         const value = rpc<T | null>({ op: "kv.get", key });
         return value === null ? undefined : value;
       },
-      set(key: string, value: unknown): void {
-        rpc({ op: "kv.set", key, value });
+      set(key: string, value: unknown, opts?: { ttlMs?: number }): void {
+        rpc({ op: "kv.set", key, value, ttlMs: opts?.ttlMs });
       },
       delete(key: string): void {
         rpc({ op: "kv.delete", key });
       },
-      keys(): string[] {
-        return rpc<string[]>({ op: "kv.keys" });
+      keys(prefix?: string): string[] {
+        return rpc<string[]>({ op: "kv.keys", prefix });
+      },
+      incr(key: string, delta = 1): number {
+        return rpc<number>({ op: "kv.incr", key, delta });
+      },
+      setIfAbsent(key: string, value: unknown, opts?: { ttlMs?: number }): boolean {
+        return rpc<boolean>({ op: "kv.setIfAbsent", key, value, ttlMs: opts?.ttlMs });
+      },
+      mget(keys: string[]): Record<string, unknown> {
+        return rpc<Record<string, unknown>>({ op: "kv.mget", keys }) ?? {};
+      },
+      mset(entries: Record<string, unknown>, opts?: { ttlMs?: number }): number {
+        return rpc<number>({ op: "kv.mset", entries, ttlMs: opts?.ttlMs });
       },
     },
     emit(name: string, payload?: unknown): string[] {

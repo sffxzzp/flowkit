@@ -16,6 +16,7 @@ import {
   newEventId,
   setGlobalRunLimit,
 } from "./runtime/dispatch.ts";
+import { exportBundle } from "./runtime/bundle.ts";
 import { createEmitter } from "./runtime/emit.ts";
 import { startMaintenance } from "./runtime/maintenance.ts";
 import { dataDir, workflowsDir } from "./runtime/paths.ts";
@@ -32,6 +33,7 @@ import { readSteps, workflowSourceFor } from "./runtime/steps.ts";
 import { createSnapshot, rollbackWorkflow } from "./runtime/versions.ts";
 import { webhookPath } from "./runtime/webhooks.ts";
 import { startApp } from "./server/app.ts";
+import { importBundleData } from "./server/routes/workflow-bundle.ts";
 
 function flagValue(args: string[], flag: string): string | undefined {
   const index = args.indexOf(flag);
@@ -734,6 +736,61 @@ async function commandExport(args: string[]): Promise<void> {
   }
 }
 
+async function commandBundle(args: string[]): Promise<void> {
+  const clean = stripFlags(args, ["--workflows", "--on-conflict"], ["--include-stores"]);
+  const action = clean[0];
+  if (action === "export") {
+    const out = clean[1] ?? "flowkit-bundle.json";
+    const namesRaw = flagValue(args, "--workflows");
+    const names = namesRaw
+      ? namesRaw
+          .split(",")
+          .map((name) => name.trim())
+          .filter(Boolean)
+      : undefined;
+    const includeStores = args.includes("--include-stores");
+    const runtime = await openLoadedRuntime();
+    try {
+      const bundle = exportBundle(runtime, { names, includeStores });
+      writeFileSync(out, `${JSON.stringify(bundle, null, 2)}\n`, "utf8");
+      console.log(`wrote ${out} (${bundle.workflows.length} workflow(s))`);
+    } finally {
+      runtime.store.close();
+    }
+    return;
+  }
+  if (action === "import") {
+    const file = clean[1];
+    if (!file) {
+      console.error("usage: bundle import <in.json> [--on-conflict skip|overwrite|error]");
+      process.exitCode = 1;
+      return;
+    }
+    const onConflict = flagValue(args, "--on-conflict") ?? "skip";
+    if (onConflict !== "skip" && onConflict !== "overwrite" && onConflict !== "error") {
+      console.error("on-conflict must be skip, overwrite or error");
+      process.exitCode = 1;
+      return;
+    }
+    const parsed = JSON.parse(readFileSync(file, "utf8")) as unknown;
+    const runtime = await openLoadedRuntime();
+    try {
+      const result = importBundleData(runtime, parsed, onConflict);
+      console.log(
+        `imported ${result.imported}, skipped ${result.skipped}, overwritten ${result.overwritten}` +
+          (result.stores ? `, store records ${result.stores}` : "")
+      );
+    } finally {
+      runtime.store.close();
+    }
+    return;
+  }
+  console.error(
+    "usage: bundle export [out.json] [--workflows a,b] [--include-stores]\n       bundle import <in.json> [--on-conflict skip|overwrite|error]"
+  );
+  process.exitCode = 1;
+}
+
 async function commandSecrets(args: string[]): Promise<void> {
   const clean = stripFlags(args, []);
   const action = clean[0] ?? "list";
@@ -939,6 +996,8 @@ usage:
   flowkit events [workflow] [--limit N] [--json]
   flowkit replay <eventId|runId>
   flowkit export <workflow> [--out file.ts]
+  flowkit bundle export [out.json] [--workflows a,b] [--include-stores]
+  flowkit bundle import <in.json> [--on-conflict skip|overwrite|error]
   flowkit secrets [list|set KEY VALUE|delete KEY]
   flowkit backup [out.db]
   flowkit restore <in.db>
@@ -1010,6 +1069,9 @@ async function main(): Promise<void> {
         return;
       case "export":
         await commandExport(rest);
+        return;
+      case "bundle":
+        await commandBundle(rest);
         return;
       case "secrets":
         await commandSecrets(rest);

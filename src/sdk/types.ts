@@ -77,11 +77,24 @@ export interface HttpResponse {
   body?: unknown;
 }
 
+export interface KVSetOptions {
+  /** Expire this entry after the given number of milliseconds. null/0 clears expiry. */
+  ttlMs?: number | null;
+}
+
 export interface KVStore {
   get<T = unknown>(key: string): T | undefined;
-  set(key: string, value: unknown): void;
+  set(key: string, value: unknown, opts?: KVSetOptions): void;
   delete(key: string): void;
-  keys(): string[];
+  keys(prefix?: string): string[];
+  /** Atomically add delta to a numeric entry (missing entries start at 0). */
+  incr(key: string, delta?: number): number;
+  /** Set only when no live entry exists. Returns true when written. */
+  setIfAbsent(key: string, value: unknown, opts?: KVSetOptions): boolean;
+  /** Read several keys; missing keys are omitted. */
+  mget(keys: string[]): Record<string, unknown>;
+  /** Write several keys atomically. Returns the number of entries written. */
+  mset(entries: Record<string, unknown>, opts?: KVSetOptions): number;
 }
 
 export interface Dollar {
@@ -153,6 +166,11 @@ export interface StepApi {
   /** Sleep, recorded as a step so long waits stay visible in history. */
   delay(name: string, ms: number, opts?: Pick<StepOptions, "condition">): Promise<void>;
   /**
+   * Evaluate a JS expression. When false, end the run cleanly with status
+   * `exited` (no failure, retry or alert).
+   */
+  filter(name: string, expression: string): Promise<{ passed: boolean }>;
+  /**
    * Run a Pipedream-style code step in node, python, bash or go.
    * Returns that step's exports, also available as `steps.<name>`.
    */
@@ -173,7 +191,7 @@ export interface StepContext {
   step: StepApi;
 }
 
-export type WorkflowStepKind = "code" | "delay" | "http";
+export type WorkflowStepKind = "code" | "delay" | "http" | "filter";
 
 /**
  * A step declared up front, so the editor can draw and edit it without
@@ -195,7 +213,7 @@ export interface WorkflowStepDef {
   env?: Record<string, string>;
   retries?: number;
   timeoutMs?: number;
-  /** JS expression. When false the step is skipped, not failed. */
+  /** JS expression. When false the step is skipped, not failed. For filter steps this is the filter expression. */
   condition?: string;
   /** Continue with later steps when this step fails. */
   continueOnError?: boolean;
