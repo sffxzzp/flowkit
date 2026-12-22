@@ -16,12 +16,15 @@ A self-hosted alternative to **Pipedream Workflows**. Run Pipedream-style automa
   - **Python** (`def handler(pd)` **or** plain top-level scripts with `if __name__ == "__main__":`, `pd.inputs["data_store"]`, `SystemExit(0)` support, PyPI auto-install)
   - **Bash** (`$PIPEDREAM_STEPS` / `$PIPEDREAM_EXPORTS`)
   - **Go** (`pd.Steps`, `pd.Export`, content-hashed binary cache)
-  - **HTTP Request** (built-in no-code request step with `{{steps.*}}`, `{{trigger.*}}`, and `{{secrets.*}}` interpolation)
+  - **HTTP Request** (built-in request step with `{{steps.*}}`, `{{trigger.*}}`, and `{{secrets.*}}` interpolation, `query` parameters, `failOnError`, and JSON-safe string escaping)
+  - **Filter** (`kind: "filter"` / `step.filter`: evaluates a JS expression; `false` ends the run cleanly as `exited` with no retry or alert)
   - **Delay** (durable waits ≥ 5s persist in SQLite and resume after restarts)
+- **Data Stores**: per-workflow persistent key-value store (`$.store` / `pd.store`) with optional TTL, atomic `incr`, `setIfAbsent`, `mget` and `mset`, prefix `keys()`, REST API, and a Data Store UI with TTL editing, search, and CSV export/import.
+- **Portable bundles**: export and import declarative workflows (optionally with Data Store records) from the Workflows UI, CLI (`flowkit bundle`), or HTTP API. Conflict modes are `skip`, `overwrite`, and `error`. Bundles never include secrets or run history.
 - **Flexible triggers**: Webhooks (`/hooks/<name>` with optional HMAC-SHA256 verification and idempotency keys), Cron (preset & IANA timezone pickers + catch-up), HTTP Poll (with dedupe), internal Events, and Manual runs.
 - **Modern bilingual IDE Builder**: Obsidian Dark / Porcelain Light themes, live 中文 / EN switching without losing drafts, CodeMirror 6 editor, non-blocking step drafts, `⌘K` command palette, drag-to-reorder steps, inline step testing, SSE live log streaming, workflow categories & Unicode display names, grid/list views with separated Active/Paused sections, and version snapshots with visual diff & rollback.
-- **Reliability**: Workflow-level default retries + per-step retry overrides with exponential backoff, per-step and whole-run timeouts, JS step conditions, `continueOnError`, concurrency limits, bounded queues, and run cancellation.
-- **Security & Operations**: Optional token auth (`FLOWKIT_TOKEN`) with HMAC-signed `HttpOnly` session cookies, SameSite/Origin checks, per-IP brute-force rate limiting (3 failed attempts → 5m–60m exponential backoff), dual-mode Secrets (encrypted/hidden) vs visible Environment Variables, SQLite hot backup/restore, retention pruning, OpenAPI (`/api/openapi.json`), and Prometheus metrics (`/metrics`).
+- **Reliability**: Workflow-level default retries + per-step retry overrides with exponential backoff, per-step and whole-run timeouts, JS step conditions, filter steps, `continueOnError`, concurrency limits, bounded queues, and run cancellation. Failure webhook alerts adapt payloads for Slack, Discord, Feishu, DingTalk, and Telegram, and keep generic JSON for other URLs.
+- **Security & Operations**: Optional token auth (`FLOWKIT_TOKEN`) with HMAC-signed `HttpOnly` session cookies, SameSite/Origin checks, per-IP brute-force rate limiting (3 failed attempts → 5m–60m exponential backoff), dual-mode Secrets (encrypted/hidden) vs visible Environment Variables, SQLite hot backup/restore, retention pruning, OpenAPI (`/api/openapi.json`), Prometheus metrics (`/metrics`), and runtime detection (`/api/health` reports Node/Python/Bash/Go availability, shown in Settings).
 
 ---
 
@@ -66,9 +69,10 @@ The image bundles Bun, Python, Bash, Go, and common CLI tools under the unprivil
 
 | View / Feature | Highlights |
 | --- | --- |
-| **Workflows** | Grid & list views, category tags & filter, Unicode/Chinese display names, Active/Paused separated sections, direct delete & per-workflow run history |
-| **IDE Builder** (`#/workflows/<name>`) | Left pipeline rail with inline trigger editor (friendly cron presets & timezone picker), CodeMirror 6 workbench, language switcher (auto-updates default templates, warns on custom code), visual HTTP Request & Delay editors, Inputs explorer, collapsible SSE test/run drawer |
+| **Workflows** | Grid & list views, category tags & filter, Unicode/Chinese display names, Active/Paused separated sections, bundle export/import, direct delete & per-workflow run history |
+| **IDE Builder** (`#/workflows/<name>`) | Left pipeline rail with inline trigger editor (friendly cron presets & timezone picker), CodeMirror 6 workbench, language switcher (auto-updates default templates, warns on custom code), visual HTTP Request, Filter & Delay editors, Inputs explorer, collapsible SSE test/run drawer |
 | **Snapshots & Diff** | Immutable version snapshots with notes, visual diff against live edits, and 1-click rollback (auto-saves a safety backup snapshot first) |
+| **Data Stores** | Per-workflow key-value records with TTL editing, search, CSV export/import, and store management |
 | **Secrets & Env** | Store encrypted **Secrets** (never returned to the browser) or visible **Environment Variables** per toggle |
 
 ### Shortcuts
@@ -138,6 +142,23 @@ export default defineWorkflow({
 
 ---
 
+### Data Stores
+
+Each workflow has a persistent key-value namespace exposed as `$.store` (Node/TS) or `pd.store` (Python), and as `pd.inputs["data_store"]` in Python. The same records are managed in the **Data Stores** view and through `/api/data-stores` and `/api/kv`.
+
+| Method (JS / Python) | Behavior |
+| --- | --- |
+| `get(key)` / `set(key, value, { ttlMs })` (Python: `set(key, value, ttl_ms=...)`) | Read or write a value. A positive `ttlMs` expires the entry; `null` or `0` clears expiry. |
+| `delete(key)` | Remove an entry. |
+| `keys(prefix?)` | List live keys, optionally filtered by prefix. |
+| `incr(key, delta?)` | Atomically add a number to a value (missing keys start at `0`). |
+| `setIfAbsent(key, value, opts?)` (Python: `set_if_absent(key, value, ttl_ms=...)`) | Write only when no live entry exists; returns a boolean. |
+| `mget(keys)` / `mset(entries, opts?)` (Python: `mset(entries, ttl_ms=...)`) | Read or write several keys at once; `mset` is atomic. |
+
+Expired entries are hidden immediately and removed by maintenance pruning.
+
+---
+
 ## Triggers & Step Options
 
 ### Triggers
@@ -154,14 +175,46 @@ export default defineWorkflow({
 
 | Option | Meaning |
 | --- | --- |
-| `kind` | `"code"` (default), `"http"`, or `"delay"` |
+| `kind` | `"code"` (default), `"http"`, `"delay"`, or `"filter"` |
 | `retries` | Extra attempts after failure (falls back to workflow `retries`, then `0`) |
 | `retryDelayMs` | Base exponential backoff delay in ms (default `500`) |
 | `timeoutMs` | Per-attempt timeout |
-| `condition` | JS expression over `steps`, `trigger`, and `$`; skips step when false |
+| `condition` | JS expression over `steps`, `trigger`, and `$`; skips step when false. Required for `filter` steps, where a false result ends the run with status `exited`. |
 | `continueOnError` | Record failure and continue to the next step |
 | `packages` | Python only: extra PyPI packages to install |
 | `env` | Extra environment variables for the child process |
+
+### HTTP Request Steps
+
+`kind: "http"` steps keep a JSON config in `code`:
+
+```json
+{
+  "method": "POST",
+  "url": "https://api.example.com/items",
+  "headers": { "authorization": "Bearer {{secrets.API_TOKEN}}" },
+  "query": { "q": "{{steps.trigger.event.payload.query}}" },
+  "body": "{\"name\": \"{{steps.trigger.event.payload.name}}\"}",
+  "failOnError": true
+}
+```
+
+- `url`, `query`, `headers`, and `body` accept `{{steps.*}}`, `{{trigger.*}}`, and `{{secrets.*}}` placeholders.
+- `query` values are URL-encoded automatically. Placeholders inside JSON strings are escaped automatically.
+- `failOnError` defaults to `true`. Set it to `false` to record non-2xx responses as successful steps with `ok: false`.
+- Imperatively, call `await step.http(name, JSON.stringify(config), opts)`.
+
+### Filter Steps
+
+A declarative filter step ends the run cleanly when its expression is false:
+
+```ts
+{ name: "only-paid", kind: "filter", condition: "steps.trigger.event.payload.plan === 'pro'" }
+```
+
+Imperatively, call `await step.filter("only-paid", "steps.trigger.event.payload.plan === 'pro'")`.
+
+The run records the step as succeeded with `{ passed: false }`, finishes with status `exited`, and skips later steps. Exited runs are not failures: there is no retry and no error alert.
 
 ---
 
@@ -169,8 +222,8 @@ export default defineWorkflow({
 
 | Language | Supported |
 | --- | --- |
-| **Node / TS** | `export default defineComponent({ async run({ steps, $ }) })`, `return` → `steps.<name>.$return_value`, `$.export`, `$.respond`, `$.flow.exit`, `process.env`, auto npm install |
-| **Python** | `def handler(pd)` **and** plain top-level scripts (`if __name__ == "__main__":`), `pd.steps`, `pd.export`, `pd.respond`, `pd.secret`, `pd.emit`, `pd.store`, `pd.inputs["data_store"]` (incl. `has()` and dict syntax), `pd.flow.exit`, `exit(0)` / `sys.exit(0)` clean exit, PyPI auto-install (incl. `# pipedream add-package` and aliases such as `Cryptodome` → `pycryptodomex`) |
+| **Node / TS** | `export default defineComponent({ async run({ steps, $ }) })`, `return` → `steps.<name>.$return_value`, `$.export`, `$.respond`, `$.flow.exit`, `$.store` (TTL, atomic ops), `process.env`, auto npm install |
+| **Python** | `def handler(pd)` **and** plain top-level scripts (`if __name__ == "__main__":`), `pd.steps`, `pd.export`, `pd.respond`, `pd.secret`, `pd.emit`, `pd.store` (TTL, atomic ops), `pd.inputs["data_store"]` (incl. `has()`, dict syntax, and null values), `pd.flow.exit`, `exit(0)` / `sys.exit(0)` clean exit, PyPI auto-install (incl. `# pipedream add-package` and aliases such as `Cryptodome` → `pycryptodomex`) |
 | **Bash** | `$PIPEDREAM_STEPS` and `$PIPEDREAM_EXPORTS` (`key:json=<json>`) |
 | **Go** | `func main()`, `pd.Steps`, `pd.Export`, `pd.Respond`, `pd.Unmarshal` / `pd.MustUnmarshal` |
 
@@ -198,6 +251,8 @@ Set `FLOWKIT_TOKEN` (e.g., `openssl rand -hex 24`) to protect the UI and admin A
 ## Backup & Migration
 
 All application state (workflows, steps, triggers, snapshots, runs, logs, events, KV data stores, secrets, env vars, and settings) lives in a single SQLite file: `<FLOWKIT_DATA_DIR>/flowkit.db`.
+
+To move only declarative workflows (and optionally Data Store records) between instances, use `flowkit bundle export` / `flowkit bundle import` or the Workflows UI. Bundles never include secrets or run history.
 
 1. **Export hot backup** from **Settings** (`GET /api/backup`) or CLI:
    ```bash
@@ -228,12 +283,14 @@ flowkit resume [runId]               Resume suspended or interrupted runs
 flowkit events [workflow]            List events
 flowkit replay <eventId|runId>       Replay an event or run
 flowkit export <workflow>            Export workflow as TypeScript
+flowkit bundle export [out.json] [--workflows a,b] [--include-stores]
+flowkit bundle import <in.json> [--on-conflict skip|overwrite|error]
 flowkit secrets [list|set|delete]    Manage secrets
 flowkit backup [out.db]              Create SQLite hot backup
 flowkit restore <in.db>              Restore from backup
 ```
 
-Full REST API schema is served at `GET /api/openapi.json`; Prometheus metrics are served at `GET /metrics`; health check is always public at `GET /api/health`.
+Full REST API schema is served at `GET /api/openapi.json`; Prometheus metrics are served at `GET /metrics`; health check is always public at `GET /api/health` and includes detected runtimes. Workflow bundles are also available at `GET /api/workflows/bundle` (`names`, `includeStores=1`) and `POST /api/workflows/bundle/import` (`onConflict`).
 
 ---
 
@@ -258,6 +315,8 @@ See [`.env.example`](.env.example) for a starter template.
 
 ```bash
 bun run typecheck     # tsc --noEmit
+bun run check:ui      # syntax-check UI scripts
+bun run check:i18n    # verify en/zh i18n keys match
 bun run test          # runtime, CLI, features, and integration tests
 bun run test:ui       # Playwright E2E tests
 bun run build:ui      # rebuild src/ui/vendor/codemirror.js
