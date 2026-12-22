@@ -469,11 +469,27 @@ function renderRail() {
       const dirty = Boolean(draft && draftDiffers(normalizeStep({ ...step, ...draft }), step));
       const isDelay = step.kind === "delay";
       const isFilter = step.kind === "filter";
+      const isHttp = step.kind === "http";
+      let httpSummary = "";
+      if (isHttp) {
+        try {
+          const cfg = JSON.parse(step.code || "{}");
+          const method = String(cfg.method || "GET").trim().toUpperCase();
+          const url = String(cfg.url || "").trim();
+          httpSummary = url ? `${method} ${url}` : method;
+        } catch {
+          httpSummary = t("steps.lines", {
+            count: Math.max(1, String(step.code || "").split("\n").length),
+          });
+        }
+      }
       const subtitle = isDelay
         ? `${t("steps.delay")} · ${fmtDuration(step.delayMs ?? 0)}`
         : isFilter
           ? `${t("builder.filterTitle")} · ${String(step.condition || "—").slice(0, 36)}`
-          : `${step.language || "node"} · ${t("steps.lines", { count: Math.max(1, String(step.code || "").split("\n").length) })}`;
+          : isHttp
+            ? `HTTP · ${httpSummary.slice(0, 36)}`
+            : `${step.language || "node"} · ${t("steps.lines", { count: Math.max(1, String(step.code || "").split("\n").length) })}`;
       return `<div class="fkb-rail-step-wrap">
         <div class="fkb-rail-step ${selected ? "selected" : ""} ${dirty ? "has-draft" : ""}" data-step="${h(
           step.name

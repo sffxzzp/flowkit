@@ -203,7 +203,11 @@ test("HTTP step supports query params, safe JSON interpolation and failOnError",
                 proto: "{{steps.toString}}",
               },
               headers: { "content-type": "application/json" },
-              body: '{"text":"{{steps.trigger.event.payload.text}}"}',
+              body: JSON.stringify({
+                text: "{{steps.trigger.event.payload.text}}",
+                wrapped: "prefix {{steps.trigger.event.payload.text}} suffix",
+                quoted: 'say: {{steps.trigger.event.payload.quote}}!',
+              }),
             }),
           },
           {
@@ -221,7 +225,11 @@ test("HTTP step supports query params, safe JSON interpolation and failOnError",
     assert.equal(imported.status, 200, imported.raw);
 
     const text = 'he said "hi"\nnext line';
-    const detail = await runWorkflow("http-options", { name: "flow kit", text });
+    const detail = await runWorkflow("http-options", {
+      name: "flow kit",
+      text,
+      quote: 'he said "hi"',
+    });
     assert.equal(detail.run.status, "succeeded");
     const callStep = detail.steps.find((step: any) => step.step === "call");
     assert.equal(callStep.data.ok, true);
@@ -231,7 +239,10 @@ test("HTTP step supports query params, safe JSON interpolation and failOnError",
     assert.equal(echo.query.q, "flow kit");
     assert.equal(echo.query.space, "a b");
     assert.equal(echo.query.proto, "");
-    assert.equal(JSON.parse(echo.body).text, text);
+    const parsedBody = JSON.parse(echo.body);
+    assert.equal(parsedBody.text, text);
+    assert.equal(parsedBody.wrapped, `prefix ${text} suffix`);
+    assert.equal(parsedBody.quoted, 'say: he said "hi"!');
 
     const softStep = detail.steps.find((step: any) => step.step === "soft");
     assert.equal(softStep.status, "succeeded");

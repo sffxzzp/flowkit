@@ -579,6 +579,18 @@ export async function execute(
             }
             return cur ?? "";
           };
+          const isInsideJsonString = (text: string, index: number): boolean => {
+            let inString = false;
+            for (let i = 0; i < index; i++) {
+              const ch = text[i];
+              if (ch === "\\") {
+                i++;
+              } else if (ch === '"') {
+                inString = !inString;
+              }
+            }
+            return inString;
+          };
           const escapeJsonContent = (value: string): string =>
             JSON.stringify(value).slice(1, -1);
           const interpolate = (input: string): string =>
@@ -588,9 +600,7 @@ export async function execute(
                 typeof value === "object" && value !== null
                   ? JSON.stringify(value)
                   : String(value ?? "");
-              const inQuotes =
-                input[offset - 1] === '"' && input[offset + match.length] === '"';
-              return inQuotes ? escapeJsonContent(text) : text;
+              return isInsideJsonString(input, offset) ? escapeJsonContent(text) : text;
             });
 
           const method = String(parsed.method || "GET").trim().toUpperCase();
