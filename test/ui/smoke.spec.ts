@@ -199,6 +199,89 @@ test("sends a test alert from Settings and shows the result", async ({ page }) =
   }
 });
 
+test("links parent and child runs triggered by $.emit in both directions", async ({
+  page,
+  request,
+}) => {
+  const suffix = Date.now().toString(36);
+  const eventName = `ui_chain_${suffix}`;
+  const parentName = `ui-chain-parent-${suffix}`;
+  const childName = `ui-chain-child-${suffix}`;
+  const child = await request.post("/api/workflows/import", {
+    data: {
+      name: childName,
+      displayName: "Chain Child",
+      triggers: [{ type: "event", name: eventName }],
+      steps: [
+        {
+          name: "capture",
+          language: "node",
+          code: "export default defineComponent({ async run({ steps }) { return { got: steps.trigger.event }; } });",
+        },
+      ],
+    },
+  });
+  expect(child.status()).toBe(200);
+  const parent = await request.post("/api/workflows/import", {
+    data: {
+      name: parentName,
+      displayName: "Chain Parent",
+      triggers: [{ type: "manual" }],
+      steps: [
+        {
+          name: "emit",
+          language: "node",
+          code: `export default defineComponent({ async run({ $ }) { const ids = $.emit(${JSON.stringify(eventName)}, { value: 42 }); return { ids }; } });`,
+        },
+      ],
+    },
+  });
+  expect(parent.status()).toBe(200);
+  try {
+    const runRes = await request.post(`/api/workflows/${parentName}/run`, { data: {} });
+    expect(runRes.status()).toBe(202);
+    const { runId: parentRunId } = await runRes.json();
+
+    await expect
+      .poll(
+        async () => {
+          const detail = await (await request.get(`/api/runs/${parentRunId}`)).json();
+          const childRun = detail.childRuns?.[0];
+          if (!childRun) return "";
+          const childDetail = await (await request.get(`/api/runs/${childRun.id}`)).json();
+          return `${detail.run.status}:${childRun.status}:${childDetail.parentRun?.id ?? ""}`;
+        },
+        { timeout: 15_000 }
+      )
+      .toBe(`succeeded:succeeded:${parentRunId}`);
+    const detail = await (await request.get(`/api/runs/${parentRunId}`)).json();
+    const childRunId = detail.childRuns[0].id as string;
+
+    await page.goto(`/#/runs/${encodeURIComponent(parentRunId)}`);
+    await expect(page.getByTestId("run-relations")).toBeVisible();
+    const childLink = page.getByTestId("run-child-link");
+    await expect(childLink).toBeVisible();
+    await expect(childLink).toContainText("Chain Child");
+    await expect(childLink).toContainText("Succeeded");
+    await expect(childLink).toHaveAttribute("href", `#/runs/${childRunId}`);
+
+    await childLink.click();
+    await expect(page).toHaveURL(new RegExp(`#/runs/${childRunId}$`));
+    const parentLink = page.getByTestId("run-parent-link");
+    await expect(parentLink).toBeVisible();
+    await expect(parentLink).toContainText("Chain Parent");
+    await expect(parentLink).toContainText("Succeeded");
+    await expect(parentLink).toHaveAttribute("href", `#/runs/${parentRunId}`);
+
+    await parentLink.click();
+    await expect(page).toHaveURL(new RegExp(`#/runs/${parentRunId}$`));
+    await expect(page.getByTestId("run-child-link")).toBeVisible();
+  } finally {
+    await request.delete(`/api/workflows/${parentName}`);
+    await request.delete(`/api/workflows/${childName}`);
+  }
+});
+
 test("toggles Active/Paused, returns 503 for paused webhooks, and still allows manual runs", async ({
   page,
   request,
