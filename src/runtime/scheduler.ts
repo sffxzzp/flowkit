@@ -192,6 +192,7 @@ export function startScheduler(options: SchedulerOptions): SchedulerHandle {
             // reload() must not re-poll immediately: wait out the remainder.
             const remaining = Math.max(0, interval - (now - last));
             const kickoff = setTimeout(() => {
+              if (stopped) return;
               runPoll();
               const timer = setInterval(runPoll, interval);
               timer.unref?.();

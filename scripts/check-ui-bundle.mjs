@@ -2,6 +2,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { computeBundleHash, parseBundleHeader } from "./ui-bundle.mjs";
 
 const root = resolve(import.meta.dirname, "..");
 const source = resolve(root, "src", "ui", "editor-src.js");
@@ -12,6 +13,7 @@ const tempOut = join(tempDir, "codemirror.js");
 
 let failed = false;
 try {
+  // Compiled bytes vary across Bun versions; only require that the build works.
   const result = spawnSync(
     bunBin,
     ["build", source, "--minify", "--format=iife", `--outfile=${tempOut}`],
@@ -26,10 +28,17 @@ try {
     console.error("✗ src/ui/vendor/codemirror.js is missing; run bun run build:ui");
     failed = true;
   } else {
-    const fresh = readFileSync(tempOut);
-    const current = readFileSync(committed);
-    if (!fresh.equals(current)) {
-      console.error("✗ src/ui/vendor/codemirror.js is out of date with src/ui/editor-src.js");
+    const expected = computeBundleHash(root);
+    const headerHash = parseBundleHeader(readFileSync(committed, "utf8"));
+    if (!headerHash) {
+      console.error(
+        "✗ src/ui/vendor/codemirror.js has no flowkit-ui-bundle hash header; run `bun run build:ui`"
+      );
+      failed = true;
+    } else if (headerHash !== expected) {
+      console.error(
+        "✗ src/ui/vendor/codemirror.js is out of date with src/ui/editor-src.js or @codemirror/* versions"
+      );
       console.error("  run `bun run build:ui` and commit the result");
       failed = true;
     }

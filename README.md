@@ -339,7 +339,7 @@ See [`.env.example`](.env.example) for a starter template.
 bun run typecheck     # tsc --noEmit
 bun run check:ui      # syntax-check UI scripts
 bun run check:i18n    # verify en/zh i18n keys match
-bun run check:bundle  # verify src/ui/vendor/codemirror.js matches editor-src.js
+bun run check:bundle  # verify the editor bundle hash header matches sources and package.json
 bun run test          # runtime, CLI, features, and integration tests
 bun run test:ui       # Playwright E2E tests
 bun run build:ui      # rebuild src/ui/vendor/codemirror.js
