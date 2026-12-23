@@ -8,7 +8,7 @@ import type { Store } from "./store.ts";
 export interface SchedulerOptions {
   store: Store;
   workflows: Workflow[];
-  emit?: (name: string, payload: unknown) => string[];
+  emit?: (name: string, payload: unknown, meta?: { parentRunId?: string }) => string[];
   log?: (message: string) => void;
 }
 
@@ -59,6 +59,7 @@ export function startScheduler(options: SchedulerOptions): SchedulerHandle {
   const jobs: Cron[] = [];
   const triggerTimers: NodeJS.Timeout[] = [];
   const pollInFlight = new Set<string>();
+  const pollLastRun = new Map<string, number>();
   const resuming = new Set<string>();
   let stopped = false;
 
@@ -69,110 +70,144 @@ export function startScheduler(options: SchedulerOptions): SchedulerHandle {
 
   function build(): void {
     stopJobs();
+    const activePolls = new Set<string>();
     for (const workflow of workflows) {
       if (workflow.enabled === false) continue;
       for (const trigger of workflow.triggers) {
         if (trigger.type === "cron") {
-          const stateKey = cronStateKey(workflow.name, trigger.schedule, trigger.timezone);
-          const fire = (payload: Record<string, unknown>): void => {
-            const event: Event = {
-              id: newEventId(),
-              type: "cron",
-              at: new Date().toISOString(),
-              payload,
-              headers: {},
-              query: {},
-            };
-            const run = dispatch(options.store, workflow, event, {
-              emit: options.emit,
-            });
-            if (!run) {
-              dropped(workflow, "cron");
-              return;
-            }
-            options.store.setSetting(stateKey, new Date().toISOString());
-            logStructured(`started ${run.runId}`, {
-              workflow: workflow.name,
-              runId: run.runId,
-              event: "cron",
-            });
-            run.done
-              .then((result) =>
-                logStructured(`${result.id} ${result.status} (${result.durationMs}ms)`, {
-                  workflow: workflow.name,
-                  runId: result.id,
-                  event: "cron",
-                })
-              )
-              .catch((err: unknown) =>
-                logStructured(String(err), {
-                  level: "error",
-                  workflow: workflow.name,
-                  event: "cron",
-                })
-              );
-          };
-
-          const job = new Cron(
-            trigger.schedule,
-            { timezone: trigger.timezone, protect: true },
-            () => fire({ schedule: trigger.schedule })
-          );
-          jobs.push(job);
-
-          if (trigger.catchUp) {
-            // Fall back to the legacy production-scoped key once so old catch-up
-            // state survives the single-environment upgrade.
-            const last =
-              options.store.getSetting(stateKey) ??
-              options.store.getSetting(
-                legacyCronStateKey(workflow.name, trigger.schedule, trigger.timezone)
-              );
-            const lastAt = last ? Date.parse(last) : NaN;
-            if (Number.isFinite(lastAt)) {
-              const calculator = new Cron(trigger.schedule, {
-                paused: true,
-                timezone: trigger.timezone,
+          let job: Cron | undefined;
+          try {
+            const stateKey = cronStateKey(workflow.name, trigger.schedule, trigger.timezone);
+            const fire = (payload: Record<string, unknown>): void => {
+              const event: Event = {
+                id: newEventId(),
+                type: "cron",
+                at: new Date().toISOString(),
+                payload,
+                headers: {},
+                query: {},
+              };
+              const run = dispatch(options.store, workflow, event, {
+                emit: options.emit,
               });
-              const missed = calculator.nextRun(new Date(lastAt));
-              calculator.stop();
-              if (missed && missed.getTime() <= Date.now() + 50) {
-                logStructured(`missed ${missed.toISOString()}, catching up once`, {
-                  level: "warn",
-                  workflow: workflow.name,
-                  event: "cron",
+              if (!run) {
+                dropped(workflow, "cron");
+                return;
+              }
+              options.store.setSetting(stateKey, new Date().toISOString());
+              logStructured(`started ${run.runId}`, {
+                workflow: workflow.name,
+                runId: run.runId,
+                event: "cron",
+              });
+              run.done
+                .then((result) =>
+                  logStructured(`${result.id} ${result.status} (${result.durationMs}ms)`, {
+                    workflow: workflow.name,
+                    runId: result.id,
+                    event: "cron",
+                  })
+                )
+                .catch((err: unknown) =>
+                  logStructured(String(err), {
+                    level: "error",
+                    workflow: workflow.name,
+                    event: "cron",
+                  })
+                );
+            };
+
+            job = new Cron(
+              trigger.schedule,
+              { timezone: trigger.timezone, protect: true },
+              () => fire({ schedule: trigger.schedule })
+            );
+
+            if (trigger.catchUp) {
+              // Fall back to the legacy production-scoped key once so old catch-up
+              // state survives the single-environment upgrade.
+              const last =
+                options.store.getSetting(stateKey) ??
+                options.store.getSetting(
+                  legacyCronStateKey(workflow.name, trigger.schedule, trigger.timezone)
+                );
+              const lastAt = last ? Date.parse(last) : NaN;
+              if (Number.isFinite(lastAt)) {
+                const calculator = new Cron(trigger.schedule, {
+                  paused: true,
+                  timezone: trigger.timezone,
                 });
-                fire({
-                  schedule: trigger.schedule,
-                  catchUp: true,
-                  missedSince: last,
-                });
+                const missed = calculator.nextRun(new Date(lastAt));
+                calculator.stop();
+                if (missed && missed.getTime() <= Date.now() + 50) {
+                  logStructured(`missed ${missed.toISOString()}, catching up once`, {
+                    level: "warn",
+                    workflow: workflow.name,
+                    event: "cron",
+                  });
+                  fire({
+                    schedule: trigger.schedule,
+                    catchUp: true,
+                    missedSince: last,
+                  });
+                }
               }
             }
-          }
 
-          const next = job.nextRun();
-          logStructured(
-            `"${trigger.schedule}"${trigger.timezone ? ` (${trigger.timezone})` : ""}, next ${
-              next ? next.toISOString() : "never"
-            }`,
-            { workflow: workflow.name, event: "cron" }
-          );
+            jobs.push(job);
+            const next = job.nextRun();
+            logStructured(
+              `"${trigger.schedule}"${trigger.timezone ? ` (${trigger.timezone})` : ""}, next ${
+                next ? next.toISOString() : "never"
+              }`,
+              { workflow: workflow.name, event: "cron" }
+            );
+          } catch (err) {
+            job?.stop();
+            logStructured(
+              `invalid cron trigger: ${err instanceof Error ? err.message : String(err)}`,
+              { level: "error", workflow: workflow.name, event: "cron" }
+            );
+            continue;
+          }
         } else if (trigger.type === "poll") {
           const interval = Math.max(10, trigger.interval || 60) * 1000;
-          const timer = setInterval(() => {
+          const key = pollKey(workflow, trigger);
+          activePolls.add(key);
+          const runPoll = (): void => {
+            pollLastRun.set(key, Date.now());
             void pollOnce(workflow, trigger).catch((err: unknown) =>
               log(`[poll] ${workflow.name}: ${err instanceof Error ? err.message : String(err)}`)
             );
-          }, interval);
-          timer.unref?.();
-          triggerTimers.push(timer);
-          void pollOnce(workflow, trigger).catch(() => undefined);
+          };
+          const last = pollLastRun.get(key);
+          const now = Date.now();
+          if (last === undefined || now - last >= interval) {
+            pollLastRun.set(key, now);
+            void pollOnce(workflow, trigger).catch(() => undefined);
+            const timer = setInterval(runPoll, interval);
+            timer.unref?.();
+            triggerTimers.push(timer);
+          } else {
+            // reload() must not re-poll immediately: wait out the remainder.
+            const remaining = Math.max(0, interval - (now - last));
+            const kickoff = setTimeout(() => {
+              runPoll();
+              const timer = setInterval(runPoll, interval);
+              timer.unref?.();
+              triggerTimers.push(timer);
+            }, remaining);
+            kickoff.unref?.();
+            triggerTimers.push(kickoff);
+          }
           log(
             `[poll] ${workflow.name}: ${trigger.method ?? "GET"} ${trigger.url} every ${interval / 1000}s`
           );
         }
       }
+    }
+    for (const key of [...pollLastRun.keys()]) {
+      if (!activePolls.has(key)) pollLastRun.delete(key);
     }
   }
 

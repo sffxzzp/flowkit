@@ -70,6 +70,39 @@ export async function notifyFailure(
 }
 
 /**
+ * Send a clearly marked test alert to the configured webhook. Reuses the same
+ * platform payload formatting as real failure alerts. Never throws.
+ */
+export async function sendTestWebhook(
+  url: string
+): Promise<{ ok: boolean; status: number; body: string }> {
+  const target = url.trim();
+  if (!/^https?:\/\//i.test(target)) {
+    return { ok: false, status: 0, body: "webhook URL must start with http:// or https://" };
+  }
+  const at = new Date().toISOString();
+  const text = `[flowkit] test alert\nsent at: ${at}`;
+  const generic = { test: true, text: "[flowkit] test alert", at };
+  const formatted = formatWebhookPayload(target, text, generic);
+  try {
+    const res = await fetch(formatted.url, {
+      method: "POST",
+      headers: { "content-type": "application/json" },
+      body: JSON.stringify(formatted.body),
+      signal: AbortSignal.timeout(10_000),
+    });
+    const body = (await res.text().catch(() => "")).slice(0, 300);
+    return { ok: res.status >= 200 && res.status < 300, status: res.status, body };
+  } catch (err) {
+    return {
+      ok: false,
+      status: 0,
+      body: (err instanceof Error ? err.message : String(err)).slice(0, 300),
+    };
+  }
+}
+
+/**
  * Adapt the alert body to common chat webhooks based on the URL host.
  * Unknown URLs keep the generic flowkit JSON payload.
  */

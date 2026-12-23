@@ -29,6 +29,17 @@ export function requestCancel(runId: string): void {
   }
 }
 
+/**
+ * Abort running child processes and HTTP requests without marking the run as
+ * manually cancelled (used for workflow timeouts).
+ */
+export function abortRun(runId: string): void {
+  const controller = controllers.get(runId);
+  if (controller && !controller.signal.aborted) {
+    controller.abort();
+  }
+}
+
 export function isCancelled(runId: string): boolean {
   return cancelled.has(runId);
 }

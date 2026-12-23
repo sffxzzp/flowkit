@@ -128,6 +128,7 @@ export function dispatch(
       startedAt: new Date().toISOString(),
       event,
       status: "queued",
+      parentRunId: options.parentRunId ?? null,
     });
   }
 

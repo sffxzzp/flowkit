@@ -127,6 +127,9 @@ export function startApp(options: AppOptions): {
   });
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
+    res.setHeader("x-content-type-options", "nosniff");
+    res.setHeader("x-frame-options", "DENY");
+    res.setHeader("referrer-policy", "no-referrer");
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
     const path = url.pathname.replace(/\/{2,}/g, "/");
     const method = (req.method ?? "GET").toUpperCase();
@@ -297,6 +300,11 @@ export function startApp(options: AppOptions): {
         } catch {
           sendJson(res, 500, { error: "ui not found" });
         }
+        return;
+      }
+      if (req.headers["if-none-match"] === html.etag) {
+        res.writeHead(304, { etag: html.etag, "cache-control": "no-cache" });
+        res.end();
         return;
       }
       res.writeHead(200, {

@@ -10,8 +10,8 @@ import type { Runtime } from "./runtime.ts";
 export function createEmitter(
   runtime: Runtime,
   log: (message: string) => void = console.log
-): (name: string, payload: unknown) => string[] {
-  const emit = (name: string, payload: unknown): string[] => {
+): (name: string, payload: unknown, meta?: { parentRunId?: string }) => string[] {
+  const emit = (name: string, payload: unknown, meta?: { parentRunId?: string }): string[] => {
     const ids: string[] = [];
     const at = new Date().toISOString();
     for (const workflow of runtime.workflows) {
@@ -29,7 +29,10 @@ export function createEmitter(
         query: {},
         name,
       };
-      const queued = dispatch(runtime.store, workflow, event, { emit });
+      const queued = dispatch(runtime.store, workflow, event, {
+        emit,
+        parentRunId: meta?.parentRunId ?? null,
+      });
       if (queued) {
         queued.done.catch(() => undefined);
         ids.push(queued.runId);

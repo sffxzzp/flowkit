@@ -96,15 +96,39 @@ export function registerRunRoutes(router: Router<RouteRequest>): void {
   });
 
   router.get("/api/runs/{id}", /^\/api\/runs\/([^/]+)$/, ({ res, ctx }, [id]) => {
-    const detail = ctx.runtime.store.getRun(id);
+    const { store } = ctx.runtime;
+    const detail = store.getRun(id);
     if (!detail) {
       sendJson(res, 404, { error: "run not found" });
       return;
     }
+    const displayNameFor = (workflow: string): string | null =>
+      store.getWorkflowMeta(workflow)?.displayName ?? null;
+    const parentId = detail.run.parent_run_id ?? null;
+    const parentDetail = parentId ? store.getRun(parentId) : undefined;
+    const parentRun = parentDetail
+      ? {
+          id: parentDetail.run.id,
+          workflow: parentDetail.run.workflow,
+          displayName: displayNameFor(parentDetail.run.workflow),
+          status: parentDetail.run.status,
+          startedAt: parentDetail.run.started_at,
+        }
+      : null;
+    const childRuns = store.listChildRuns(id).map((child) => ({
+      id: child.id,
+      workflow: child.workflow,
+      displayName: displayNameFor(child.workflow),
+      status: child.status,
+      startedAt: child.started_at,
+      durationMs: child.duration_ms,
+    }));
     sendJson(res, 200, {
       run: detail.run,
       steps: detail.steps.map((step) => ({ ...step, data: parseMaybe(step.data) })),
       logs: detail.logs,
+      parentRun,
+      childRuns,
     });
   });
 

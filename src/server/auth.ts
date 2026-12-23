@@ -122,11 +122,34 @@ export function isSecureRequest(req: IncomingMessage): boolean {
   return "encrypted" in req.socket && Boolean(req.socket.encrypted);
 }
 
-export function clientIp(req: IncomingMessage): string {
-  const flyIp = req.headers["fly-client-ip"];
-  if (typeof flyIp === "string" && flyIp.trim()) return flyIp.trim();
-  const forwarded = req.headers["x-forwarded-for"];
-  if (typeof forwarded === "string" && forwarded.trim()) {
+/**
+ * Trust reverse-proxy IP headers only when explicitly enabled, or on Fly.io
+ * (FLY_APP_NAME) unless explicitly disabled. Direct deployments stay safe from
+ * forged Fly-Client-IP / X-Forwarded-For headers.
+ */
+export function trustProxyFromEnv(env: NodeJS.ProcessEnv = process.env): boolean {
+  const raw = env.FLOWKIT_TRUST_PROXY?.trim().toLowerCase();
+  if (raw === "1" || raw === "true" || raw === "yes") return true;
+  if (raw === "0" || raw === "false" || raw === "no") return false;
+  return Boolean(env.FLY_APP_NAME);
+}
+
+function headerValue(req: IncomingMessage, name: string): string {
+  const value = req.headers[name];
+  const raw = Array.isArray(value) ? value[0] : value;
+  return typeof raw === "string" ? raw.trim() : "";
+}
+
+export function clientIp(req: IncomingMessage, trustProxy = trustProxyFromEnv()): string {
+  if (!trustProxy) return req.socket.remoteAddress ?? "unknown";
+  const flyIp = headerValue(req, "fly-client-ip");
+  if (flyIp) return flyIp;
+  const cfIp = headerValue(req, "cf-connecting-ip");
+  if (cfIp) return cfIp;
+  const realIp = headerValue(req, "x-real-ip");
+  if (realIp) return realIp;
+  const forwarded = headerValue(req, "x-forwarded-for");
+  if (forwarded) {
     const first = forwarded.split(",")[0]?.trim();
     if (first) return first;
   }

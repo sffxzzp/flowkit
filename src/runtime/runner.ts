@@ -14,7 +14,8 @@ import type {
 } from "../sdk/types.ts";
 import { runBus } from "./bus.ts";
 import { runCode } from "./code/index.ts";
-import { CancelledError, clearCancel, isCancelled, registerRunController } from "./cancel.ts";
+import { abortRun, CancelledError, clearCancel, isCancelled, registerRunController } from "./cancel.ts";
+import { executeHttpStep } from "./http-step.ts";
 import { logStructured } from "./log.ts";
 import { notifyFailure, resetFailureStreak } from "./notify.ts";
 import type { Store } from "./store.ts";
@@ -41,7 +42,9 @@ export interface RunOptions {
   /** Pre-populate `steps` — used by the builder's step test. */
   seedSteps?: Record<string, unknown>;
   /** Dispatch a named event to other workflows in this environment. */
-  emit?: (name: string, payload: unknown) => string[];
+  emit?: (name: string, payload: unknown, meta?: { parentRunId?: string }) => string[];
+  /** Parent run id when this run was triggered by another run (e.g. $.emit). */
+  parentRunId?: string | null;
   /** Skip failure webhook / error_event / streak tracking (used for ad-hoc step tests). */
   dryRun?: boolean;
 }
@@ -139,13 +142,18 @@ function triggerContextFor(event: Event, workflowName: string) {
   };
 }
 
-function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  label: string,
+  onTimeout?: () => void
+): Promise<T> {
   if (!Number.isFinite(ms) || ms <= 0) return promise;
   return new Promise<T>((resolveTimeout, rejectTimeout) => {
-    const timer = setTimeout(
-      () => rejectTimeout(new TimeoutError(`${label} timed out after ${ms}ms`)),
-      ms
-    );
+    const timer = setTimeout(() => {
+      rejectTimeout(new TimeoutError(`${label} timed out after ${ms}ms`));
+      onTimeout?.();
+    }, ms);
     promise.then(
       (value) => {
         clearTimeout(timer);
@@ -210,7 +218,14 @@ export async function execute(
   } else if (options.queued) {
     store.markRunRunning(id);
   } else {
-    store.createRun({ id, workflow: workflow.name, trigger: event.type, startedAt, event });
+    store.createRun({
+      id,
+      workflow: workflow.name,
+      trigger: event.type,
+      startedAt,
+      event,
+      parentRunId: options.parentRunId ?? null,
+    });
   }
   runBus.emitStatus(id, "running");
 
@@ -280,8 +295,8 @@ export async function execute(
     return value;
   };
 
-  const emitFn = (name: string, payload?: unknown): string[] => {
-    return options.emit ? options.emit(name, payload) : [];
+  const emitFn = (name: string, payload?: unknown, meta?: { parentRunId?: string }): string[] => {
+    return options.emit ? options.emit(name, payload, meta ?? { parentRunId: id }) : [];
   };
 
   const dollar: Dollar = {
@@ -539,136 +554,18 @@ export async function execute(
     http: <T = Record<string, unknown>>(name: string, rawConfig: string, opts?: StepOptions) => {
       return runStep<T>(
         name,
-        async () => {
-          let parsed: {
-            method?: string;
-            url?: string;
-            headers?: Record<string, string>;
-            query?: Record<string, unknown>;
-            body?: string;
-            failOnError?: boolean;
-          };
-          try {
-            parsed = JSON.parse(rawConfig || "{}") as typeof parsed;
-          } catch {
-            throw new Error(`http step "${name}" has invalid JSON config`);
-          }
-          const lookupPath = (path: string): unknown => {
-            const parts = path.split(".").filter(Boolean);
-            const root = parts.shift();
-            if (root === "secrets") {
-              const key = parts.join(".");
-              return key ? secretLookup(key) : "";
-            }
-            let cur: unknown =
-              root === "trigger"
-                ? { event }
-                : root === "steps"
-                  ? { trigger: { event }, ...steps }
-                  : undefined;
-            for (const part of parts) {
-              if (
-                cur &&
-                typeof cur === "object" &&
-                Object.prototype.hasOwnProperty.call(cur, part)
-              ) {
-                cur = (cur as Record<string, unknown>)[part];
-              } else {
-                return "";
-              }
-            }
-            return cur ?? "";
-          };
-          const isInsideJsonString = (text: string, index: number): boolean => {
-            let inString = false;
-            for (let i = 0; i < index; i++) {
-              const ch = text[i];
-              if (ch === "\\") {
-                i++;
-              } else if (ch === '"') {
-                inString = !inString;
-              }
-            }
-            return inString;
-          };
-          const escapeJsonContent = (value: string): string =>
-            JSON.stringify(value).slice(1, -1);
-          const interpolate = (input: string): string =>
-            input.replace(/\{\{\s*([a-zA-Z0-9_.-]+)\s*\}\}/g, (match, expr: string, offset: number) => {
-              const value = lookupPath(expr);
-              const text =
-                typeof value === "object" && value !== null
-                  ? JSON.stringify(value)
-                  : String(value ?? "");
-              return isInsideJsonString(input, offset) ? escapeJsonContent(text) : text;
-            });
-
-          const method = String(parsed.method || "GET").trim().toUpperCase();
-          let url = interpolate(String(parsed.url || "").trim());
-          if (!url) throw new Error(`http step "${name}" requires a URL`);
-          if (parsed.query && typeof parsed.query === "object" && !Array.isArray(parsed.query)) {
-            const params = new URLSearchParams();
-            for (const [k, v] of Object.entries(parsed.query)) {
-              if (v === undefined || v === null) continue;
-              params.append(k, interpolate(String(v)));
-            }
-            const queryString = params.toString();
-            if (queryString) url += (url.includes("?") ? "&" : "?") + queryString;
-          }
-
-          const headers: Record<string, string> = {};
-          if (parsed.headers && typeof parsed.headers === "object") {
-            for (const [k, v] of Object.entries(parsed.headers)) {
-              if (k.trim()) headers[k.trim()] = interpolate(String(v ?? ""));
-            }
-          }
-          const hasBody = method !== "GET" && method !== "HEAD" && typeof parsed.body === "string" && parsed.body.length > 0;
-          const body = hasBody ? interpolate(parsed.body!) : undefined;
-          if (hasBody && !Object.keys(headers).some((k) => k.toLowerCase() === "content-type")) {
-            headers["content-type"] = "application/json";
-          }
-
-          log(name, "info", `HTTP ${method} ${url}`);
-          const controller = new AbortController();
-          const onAbort = () => controller.abort();
-          signal?.addEventListener("abort", onAbort, { once: true });
-          const timer = opts?.timeoutMs ? setTimeout(() => controller.abort(), opts.timeoutMs) : undefined;
-          try {
-            const res = await fetch(url, {
-              method,
-              headers,
-              body,
-              signal: controller.signal,
-            });
-            const contentType = res.headers.get("content-type") ?? "";
-            const text = await res.text();
-            let data: unknown = text;
-            if (contentType.includes("json") && text) {
-              try {
-                data = JSON.parse(text);
-              } catch {
-                data = text;
-              }
-            }
-            const resHeaders: Record<string, string> = {};
-            res.headers.forEach((value, key) => {
-              resHeaders[key] = value;
-            });
-            log(name, res.ok ? "info" : "error", `HTTP ${res.status} ${res.statusText}`);
-            if (!res.ok && parsed.failOnError !== false) {
-              throw new Error(`HTTP ${res.status} ${res.statusText}: ${text.slice(0, 300)}`);
-            }
-            return {
-              status: res.status,
-              ok: res.ok,
-              headers: resHeaders,
-              data,
-            } as T;
-          } finally {
-            if (timer) clearTimeout(timer);
-            signal?.removeEventListener("abort", onAbort);
-          }
-        },
+        async () =>
+          executeHttpStep<T>({
+            name,
+            rawConfig,
+            event,
+            steps,
+            secretLookup,
+            log: (level, message) => log(name, level, message),
+            signal,
+            timeoutMs: opts?.timeoutMs,
+            deadline,
+          }),
         opts
       );
     },
@@ -681,7 +578,8 @@ export async function execute(
     await withTimeout(
       Promise.resolve().then(() => workflow.run(context())),
       timeoutMs,
-      `workflow "${workflow.name}"`
+      `workflow "${workflow.name}"`,
+      () => abortRun(id)
     );
   } catch (err) {
     if (err instanceof SuspendError) {
@@ -706,7 +604,7 @@ export async function execute(
   }
 
   if (isCancelled(id) && status === "succeeded") status = "cancelled";
-  if (status === "succeeded") store.deleteSuspension(id);
+  if (status !== "suspended") store.deleteSuspension(id);
 
   const durationMs = Date.now() - started;
   if (status === "suspended") {
@@ -736,13 +634,17 @@ export async function execute(
       const isSelfErrorEvent = event.type === "event" && event.name === errorEvent;
       if (errorEvent && !isSelfErrorEvent && options.emit) {
         try {
-          options.emit(errorEvent, {
-            runId: id,
-            workflow: workflow.name,
-            status,
-            error: error ?? null,
-            event,
-          });
+          options.emit(
+            errorEvent,
+            {
+              runId: id,
+              workflow: workflow.name,
+              status,
+              error: error ?? null,
+              event,
+            },
+            { parentRunId: id }
+          );
         } catch {
           // a failing error handler must not change this run's outcome
         }

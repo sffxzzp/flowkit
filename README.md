@@ -23,8 +23,10 @@ A self-hosted alternative to **Pipedream Workflows**. Run Pipedream-style automa
 - **Portable bundles**: export and import declarative workflows (optionally with Data Store records) from the Workflows UI, CLI (`flowkit bundle`), or HTTP API. Conflict modes are `skip`, `overwrite`, and `error`. Bundles never include secrets or run history.
 - **Flexible triggers**: Webhooks (`/hooks/<name>` with optional HMAC-SHA256 verification and idempotency keys), Cron (preset & IANA timezone pickers + catch-up), HTTP Poll (with dedupe), internal Events, and Manual runs.
 - **Modern bilingual IDE Builder**: Obsidian Dark / Porcelain Light themes, live 中文 / EN switching without losing drafts, CodeMirror 6 editor, non-blocking step drafts, `⌘K` command palette, drag-to-reorder steps, inline step testing, SSE live log streaming, workflow categories & Unicode display names, grid/list views with separated Active/Paused sections, and version snapshots with visual diff & rollback.
-- **Reliability**: Workflow-level default retries + per-step retry overrides with exponential backoff, per-step and whole-run timeouts, JS step conditions, filter steps, `continueOnError`, concurrency limits, bounded queues, and run cancellation. Failure webhook alerts adapt payloads for Slack, Discord, Feishu, DingTalk, and Telegram, and keep generic JSON for other URLs.
-- **Security & Operations**: Optional token auth (`FLOWKIT_TOKEN`) with HMAC-signed `HttpOnly` session cookies, SameSite/Origin checks, per-IP brute-force rate limiting (3 failed attempts → 5m–60m exponential backoff), dual-mode Secrets (encrypted/hidden) vs visible Environment Variables, SQLite hot backup/restore, retention pruning, OpenAPI (`/api/openapi.json`), Prometheus metrics (`/metrics`), and runtime detection (`/api/health` reports Node/Python/Bash/Go availability, shown in Settings).
+- **Reliability**: Workflow-level default retries + per-step retry overrides with exponential backoff, per-step and whole-run timeouts (a run timeout aborts running child processes and HTTP requests), JS step conditions, filter steps, `continueOnError`, concurrency limits, bounded queues, and run cancellation. Failure webhook alerts adapt payloads for Slack, Discord, Feishu, DingTalk, and Telegram, keep generic JSON for other URLs, and can be verified with **Send test** in Settings.
+- **Run chains**: Runs triggered by `$.emit()` / `pd.emit()` record `parent_run_id`. Run detail (`GET /api/runs/<id>`) returns `parentRun` and `childRuns`, and the UI links both directions.
+- **Built-in templates**: New workflow dialog ships four starters: blank, Cron monitor + Data Store dedupe + notification, Webhook filter & forward, and Python scheduled script.
+- **Security & Operations**: Optional token auth (`FLOWKIT_TOKEN`) with HMAC-signed `HttpOnly` session cookies, SameSite/Origin checks, per-IP brute-force rate limiting (3 failed attempts → 5m–60m exponential backoff; proxy headers trusted only with `FLOWKIT_TRUST_PROXY=1` or on Fly.io), baseline security response headers, dual-mode Secrets (encrypted/hidden) vs visible Environment Variables, SQLite hot backup/restore, retention pruning, OpenAPI (`/api/openapi.json`), Prometheus metrics (`/metrics`), and runtime detection (`/api/health` reports Node/Python/Bash/Go availability, shown in Settings).
 
 ---
 
@@ -69,11 +71,13 @@ The image bundles Bun, Python, Bash, Go, and common CLI tools under the unprivil
 
 | View / Feature | Highlights |
 | --- | --- |
-| **Workflows** | Grid & list views, category tags & filter, Unicode/Chinese display names, Active/Paused separated sections, bundle export/import, direct delete & per-workflow run history |
+| **Workflows** | Grid & list views, category tags & filter, Unicode/Chinese display names, Active/Paused separated sections, built-in starter templates, bundle export/import, direct delete & per-workflow run history |
 | **IDE Builder** (`#/workflows/<name>`) | Left pipeline rail with inline trigger editor (friendly cron presets & timezone picker), CodeMirror 6 workbench, language switcher (auto-updates default templates, warns on custom code), visual HTTP Request, Filter & Delay editors, Inputs explorer, collapsible SSE test/run drawer |
+| **Runs** | Filterable run history, step timeline, live SSE logs, event payload, and parent/child run links for `$.emit()` chains |
 | **Snapshots & Diff** | Immutable version snapshots with notes, visual diff against live edits, and 1-click rollback (auto-saves a safety backup snapshot first) |
 | **Data Stores** | Per-workflow key-value records with TTL editing, search, CSV export/import, and store management |
 | **Secrets & Env** | Store encrypted **Secrets** (never returned to the browser) or visible **Environment Variables** per toggle |
+| **Settings** | Failure webhook & error event, alert threshold with one-click **Send test**, retention limits, hot backup download, prune now, runtime status |
 
 ### Shortcuts
 
@@ -216,6 +220,21 @@ Imperatively, call `await step.filter("only-paid", "steps.trigger.event.payload.
 
 The run records the step as succeeded with `{ passed: false }`, finishes with status `exited`, and skips later steps. Exited runs are not failures: there is no retry and no error alert.
 
+### Built-in Workflow Templates
+
+The **New workflow** dialog offers four starters (stored as normal editable declarative workflows):
+
+| Template | Flow |
+| --- | --- |
+| Blank workflow | Manual trigger + one Node step (default) |
+| Cron monitor · dedupe · notify | Hourly cron → HTTP GET → Node step using `$.store.setIfAbsent()` → Filter → HTTP POST alert |
+| Webhook filter & forward | Webhook POST → Filter on a payload field → HTTP POST forward with `{{steps.trigger.event.body.*}}` |
+| Python scheduled script | Daily 09:00 cron → Python top-level script using `pd.store` and `os.environ` |
+
+### Run Chains
+
+When a workflow calls `$.emit(name, payload)` (Node) or `pd.emit(name, payload)` (Python), every triggered child run records the caller in `parent_run_id`. `GET /api/runs/<id>` returns `parentRun` and `childRuns`, and the run detail view links both directions.
+
 ---
 
 ## Pipedream Compatibility
@@ -244,6 +263,8 @@ Set `FLOWKIT_TOKEN` (e.g., `openssl rand -hex 24`) to protect the UI and admin A
 - Accepts `Authorization: Bearer <token>`, `x-flowkit-token`, or an HMAC-derived `HttpOnly; SameSite=Strict` session cookie from `/login`.
 - Cookie-authenticated mutations verify `Origin` matches `Host`.
 - Built-in per-IP rate limiter on `/auth/login` and failed token auth attempts: **3 consecutive failures** within 15 minutes trigger a cooldown with exponential backoff (**5m → 10m → 20m → 40m → 60m max**), returning `429` with `Retry-After`.
+- By default the limiter uses the TCP peer address, so forged `Fly-Client-IP` / `X-Forwarded-For` headers cannot bypass it. Set `FLOWKIT_TRUST_PROXY=1` behind Nginx / Caddy / Cloudflare and other reverse proxies; trusted headers are read in order `Fly-Client-IP` → `CF-Connecting-IP` → `X-Real-IP` → `X-Forwarded-For` first entry. Fly.io (`FLY_APP_NAME`) is auto-detected unless `FLOWKIT_TRUST_PROXY=0`.
+- Settings → **Send test** (`POST /api/settings/test-webhook`) posts a `[flowkit] test alert` through the same payload formatting as failure alerts and shows the target status code.
 - Leaving `FLOWKIT_TOKEN` unset keeps the server open — use only on localhost.
 
 ---
@@ -305,6 +326,7 @@ Full REST API schema is served at `GET /api/openapi.json`; Prometheus metrics ar
 | `FLOWKIT_ACTOR` | `local` | Actor recorded on snapshots |
 | `FLOWKIT_MAX_ACTIVE_RUNS` | `0` | Global cap on concurrent runs (`0` = unlimited) |
 | `FLOWKIT_LOG_FORMAT` | `text` | `text` or `json` |
+| `FLOWKIT_TRUST_PROXY` | unset (auto on Fly.io) | Trust proxy client-IP headers for rate limiting (`1`/`true`/`yes` or `0`/`false`/`no`) |
 | `FLOWKIT_URL` | unset | Default server URL for remote CLI commands |
 
 See [`.env.example`](.env.example) for a starter template.
@@ -317,6 +339,7 @@ See [`.env.example`](.env.example) for a starter template.
 bun run typecheck     # tsc --noEmit
 bun run check:ui      # syntax-check UI scripts
 bun run check:i18n    # verify en/zh i18n keys match
+bun run check:bundle  # verify src/ui/vendor/codemirror.js matches editor-src.js
 bun run test          # runtime, CLI, features, and integration tests
 bun run test:ui       # Playwright E2E tests
 bun run build:ui      # rebuild src/ui/vendor/codemirror.js

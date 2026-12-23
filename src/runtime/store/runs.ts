@@ -39,10 +39,11 @@ export class RunRepo {
     startedAt: string;
     event: Event;
     status?: "running" | "queued";
+    parentRunId?: string | null;
   }): void {
     this.db
       .query(
-        "INSERT INTO runs (id, workflow, trigger, status, started_at, event) VALUES (?, ?, ?, ?, ?, ?)"
+        "INSERT INTO runs (id, workflow, trigger, status, started_at, event, parent_run_id) VALUES (?, ?, ?, ?, ?, ?, ?)"
       )
       .run(
         input.id,
@@ -50,7 +51,8 @@ export class RunRepo {
         input.trigger,
         input.status ?? "running",
         input.startedAt,
-        toJson(input.event)
+        toJson(input.event),
+        input.parentRunId ?? null
       );
   }
 
@@ -230,6 +232,14 @@ export class RunRepo {
       )
       .get(...params);
     return row?.count ?? 0;
+  }
+
+  listChildRuns(parentRunId: string): RunRecord[] {
+    return this.db
+      .query<RunRecord, [string]>(
+        "SELECT * FROM runs WHERE parent_run_id = ? ORDER BY started_at ASC LIMIT 100"
+      )
+      .all(parentRunId);
   }
 
   listUnfinishedRuns(): RunRecord[] {

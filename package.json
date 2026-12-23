@@ -17,6 +17,7 @@
     "typecheck": "tsc --noEmit",
     "check:ui": "node scripts/check-ui.mjs",
     "check:i18n": "node scripts/check-i18n.mjs",
+    "check:bundle": "node scripts/check-ui-bundle.mjs",
     "test": "bun test test/*.test.ts",
     "test:ui": "playwright test -c test/ui/playwright.config.ts",
     "build:ui": "bun build src/ui/editor-src.js --minify --format=iife --outfile=src/ui/vendor/codemirror.js"

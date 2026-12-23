@@ -30,7 +30,10 @@ export async function renderSettings() {
           <div class="section-label">${h(t("settings.errorHandling"))}</div>
           <div class="field">
             <label for="set-webhook">${h(t("settings.failureWebhook"))}</label>
-            <input id="set-webhook" data-testid="settings-error-webhook" type="url" placeholder="${h(t("settings.failureWebhookPlaceholder"))}" value="${h(settings.error_webhook || "")}">
+            <div style="display:flex;gap:8px;align-items:center">
+              <input id="set-webhook" data-testid="settings-error-webhook" type="url" placeholder="${h(t("settings.failureWebhookPlaceholder"))}" value="${h(settings.error_webhook || "")}" style="flex:1;min-width:0">
+              <button type="button" class="btn" id="set-test-webhook" data-testid="settings-test-webhook">${h(t("settings.testWebhook"))}</button>
+            </div>
             <div class="hint">${h(t("settings.failureWebhookPlatforms"))}</div>
           </div>
           <div class="field-row">
@@ -151,6 +154,40 @@ export async function renderSettings() {
       toast(err.message, "err");
     } finally {
       if (button) button.disabled = false;
+    }
+  });
+
+  document.getElementById("set-test-webhook")?.addEventListener("click", async () => {
+    const button = document.getElementById("set-test-webhook");
+    const url = (document.getElementById("set-webhook")?.value || "").trim();
+    if (!url) {
+      toast(t("settings.testWebhookEmpty"), "err");
+      return;
+    }
+    if (button) {
+      button.disabled = true;
+      button.textContent = t("settings.testWebhookSending");
+    }
+    try {
+      const result = await api("/api/settings/test-webhook", "POST", { url });
+      if (result?.ok) {
+        toast(t("settings.testWebhookOk", { status: result.status }), "ok");
+      } else {
+        toast(
+          t("settings.testWebhookFail", {
+            status: result?.status ?? 0,
+            error: result?.error || "",
+          }),
+          "err"
+        );
+      }
+    } catch (err) {
+      toast(t("settings.testWebhookFail", { status: 0, error: err.message }), "err");
+    } finally {
+      if (button) {
+        button.disabled = false;
+        button.textContent = t("settings.testWebhook");
+      }
     }
   });
 

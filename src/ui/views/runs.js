@@ -278,6 +278,8 @@ export async function renderRun(id) {
   const run = detail.run;
   const steps = detail.steps || [];
   const logs = detail.logs || [];
+  const parentRun = detail.parentRun || null;
+  const childRuns = Array.isArray(detail.childRuns) ? detail.childRuns : [];
   if (previousRunId !== run.id) {
     state.runStep = null;
     state.runLogStep = null;
@@ -378,6 +380,43 @@ export async function renderRun(id) {
         <div class="stat-sub">${h(t("runs.stepCount", { count: steps.length, logs: logs.length }))}</div>
       </div>
     </div>
+    ${
+      parentRun || childRuns.length
+        ? `<div class="card" style="margin-top:12px" data-testid="run-relations"><div class="card-body" style="display:flex;flex-direction:column;gap:10px">
+            ${
+              parentRun
+                ? `<div class="meta-line" data-testid="run-parent">
+                    <span class="section-label">${h(t("runs.parentRun"))}</span>
+                    <a href="#/runs/${encodeURIComponent(parentRun.id)}" data-testid="run-parent-link" style="display:inline-flex;align-items:center;gap:6px;text-decoration:none">
+                      ${statusBadge(parentRun.status)}
+                      <span class="workflow-label">${h(parentRun.displayName || workflowDisplayName(parentRun.workflow))}</span>
+                      <span class="muted-sm mono">${h(shortId(parentRun.id))}</span>
+                    </a>
+                  </div>`
+                : ""
+            }
+            ${
+              childRuns.length
+                ? `<div data-testid="run-children">
+                    <div class="section-label" style="margin-bottom:6px">${h(t("runs.childRuns"))} · ${childRuns.length}</div>
+                    <div style="display:flex;flex-wrap:wrap;gap:10px">
+                      ${childRuns
+                        .map(
+                          (child) =>
+                            `<a href="#/runs/${encodeURIComponent(child.id)}" data-testid="run-child-link" data-child-run="${h(child.id)}" style="display:inline-flex;align-items:center;gap:6px;text-decoration:none">
+                              ${statusBadge(child.status)}
+                              <span class="workflow-label">${h(child.displayName || workflowDisplayName(child.workflow))}</span>
+                              <span class="muted-sm">${h(fmtDuration(child.durationMs))}</span>
+                            </a>`
+                        )
+                        .join("")}
+                    </div>
+                  </div>`
+                : ""
+            }
+          </div></div>`
+        : ""
+    }
     ${run.error ? `<div class="banner err" style="margin-top:12px"><strong>${h(t("common.error"))}:</strong>&nbsp;${h(run.error)}</div>` : ""}
     <div class="split" style="margin-top:14px">
       <div class="card steps-panel">
