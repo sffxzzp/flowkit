@@ -1,3 +1,4 @@
+import { createServer } from "node:http";
 import { expect, test, type Page } from "@playwright/test";
 
 test.describe.configure({ mode: "serial" });
@@ -70,7 +71,7 @@ test("creates a workflow, adds a step, edits and saves it, then tests it with lo
   await page.getByTestId("new-workflow").click();
   await expect(page.getByTestId("new-workflow-dialog")).toBeVisible();
   await page.getByTestId("new-workflow-name").fill("ui-created");
-  await page.getByTestId("new-workflow-template").selectOption("blank");
+  await page.getByTestId("new-wf-template").selectOption("blank");
   await page.getByTestId("create-workflow-submit").click();
 
   await expect(page).toHaveURL(/#\/workflows\/ui-created$/);
@@ -126,6 +127,158 @@ test("shows the HTTP step method and URL in the builder rail", async ({ page, re
     await expect(node.locator(".fkb-step-sub")).toHaveText("HTTP · POST https://example.com/api/items");
   } finally {
     await request.delete("/api/workflows/ui-http-step");
+  }
+});
+
+test("creates a workflow from a built-in template with all steps stored", async ({
+  page,
+  request,
+}) => {
+  await page.goto("/");
+  await page.getByTestId("new-workflow").click();
+  await expect(page.getByTestId("new-workflow-dialog")).toBeVisible();
+  await expect(page.getByTestId("new-wf-template")).toHaveValue("blank");
+  await page.getByTestId("new-wf-template").selectOption("cron-monitor");
+  await expect(page.locator("#nw-template-desc")).toContainText("Hourly cron");
+  await page.getByTestId("new-workflow-name").fill("ui-template-cron");
+  await page.getByTestId("create-workflow-submit").click();
+
+  await expect(page).toHaveURL(/#\/workflows\/ui-template-cron$/);
+  await expect(page.getByTestId("builder")).toBeVisible();
+  await expect(page.getByTestId("step-node")).toHaveCount(4);
+
+  const detail = await request.get("/api/workflows/ui-template-cron");
+  expect(detail.status()).toBe(200);
+  const workflow = await detail.json();
+  expect(workflow.triggers[0].type).toBe("cron");
+  expect(workflow.steps.map((step: any) => `${step.name}:${step.kind}`)).toEqual([
+    "fetch_items:http",
+    "dedupe:code",
+    "has_new:filter",
+    "notify:http",
+  ]);
+  await request.delete("/api/workflows/ui-template-cron");
+});
+
+test("sends a test alert from Settings and shows the result", async ({ page }) => {
+  const received: any[] = [];
+  const server = createServer((req, res) => {
+    let raw = "";
+    req.on("data", (chunk) => {
+      raw += chunk;
+    });
+    req.on("end", () => {
+      try {
+        received.push(JSON.parse(raw));
+      } catch {
+        received.push(raw);
+      }
+      res.writeHead(204);
+      res.end();
+    });
+  });
+  await new Promise<void>((resolveListen) => server.listen(0, "127.0.0.1", resolveListen));
+  const address = server.address();
+  if (!address || typeof address !== "object") throw new Error("webhook test server did not bind");
+  try {
+    await page.goto("/#/settings");
+    await expect(page.getByTestId("settings-test-webhook")).toBeVisible();
+    await page
+      .getByTestId("settings-error-webhook")
+      .fill(`http://127.0.0.1:${address.port}/hook`);
+    await page.getByTestId("settings-test-webhook").click();
+    await expect(page.locator("#toast")).toContainText("Test alert sent (HTTP 204)");
+    await expect.poll(() => received.length).toBe(1);
+    expect(String(received[0].text)).toContain("[flowkit] test alert");
+
+    await page.getByTestId("settings-error-webhook").fill("ftp://invalid.example.com/hook");
+    await page.getByTestId("settings-test-webhook").click();
+    await expect(page.locator("#toast")).toContainText("Test alert failed");
+  } finally {
+    await new Promise<void>((resolveClose) => server.close(() => resolveClose()));
+  }
+});
+
+test("links parent and child runs triggered by $.emit in both directions", async ({
+  page,
+  request,
+}) => {
+  const suffix = Date.now().toString(36);
+  const eventName = `ui_chain_${suffix}`;
+  const parentName = `ui-chain-parent-${suffix}`;
+  const childName = `ui-chain-child-${suffix}`;
+  const child = await request.post("/api/workflows/import", {
+    data: {
+      name: childName,
+      displayName: "Chain Child",
+      triggers: [{ type: "event", name: eventName }],
+      steps: [
+        {
+          name: "capture",
+          language: "node",
+          code: "export default defineComponent({ async run({ steps }) { return { got: steps.trigger.event }; } });",
+        },
+      ],
+    },
+  });
+  expect(child.status()).toBe(200);
+  const parent = await request.post("/api/workflows/import", {
+    data: {
+      name: parentName,
+      displayName: "Chain Parent",
+      triggers: [{ type: "manual" }],
+      steps: [
+        {
+          name: "emit",
+          language: "node",
+          code: `export default defineComponent({ async run({ $ }) { const ids = $.emit(${JSON.stringify(eventName)}, { value: 42 }); return { ids }; } });`,
+        },
+      ],
+    },
+  });
+  expect(parent.status()).toBe(200);
+  try {
+    const runRes = await request.post(`/api/workflows/${parentName}/run`, { data: {} });
+    expect(runRes.status()).toBe(202);
+    const { runId: parentRunId } = await runRes.json();
+
+    await expect
+      .poll(
+        async () => {
+          const detail = await (await request.get(`/api/runs/${parentRunId}`)).json();
+          const childRun = detail.childRuns?.[0];
+          if (!childRun) return "";
+          const childDetail = await (await request.get(`/api/runs/${childRun.id}`)).json();
+          return `${detail.run.status}:${childRun.status}:${childDetail.parentRun?.id ?? ""}`;
+        },
+        { timeout: 15_000 }
+      )
+      .toBe(`succeeded:succeeded:${parentRunId}`);
+    const detail = await (await request.get(`/api/runs/${parentRunId}`)).json();
+    const childRunId = detail.childRuns[0].id as string;
+
+    await page.goto(`/#/runs/${encodeURIComponent(parentRunId)}`);
+    await expect(page.getByTestId("run-relations")).toBeVisible();
+    const childLink = page.getByTestId("run-child-link");
+    await expect(childLink).toBeVisible();
+    await expect(childLink).toContainText("Chain Child");
+    await expect(childLink).toContainText("Succeeded");
+    await expect(childLink).toHaveAttribute("href", `#/runs/${childRunId}`);
+
+    await childLink.click();
+    await expect(page).toHaveURL(new RegExp(`#/runs/${childRunId}$`));
+    const parentLink = page.getByTestId("run-parent-link");
+    await expect(parentLink).toBeVisible();
+    await expect(parentLink).toContainText("Chain Parent");
+    await expect(parentLink).toContainText("Succeeded");
+    await expect(parentLink).toHaveAttribute("href", `#/runs/${parentRunId}`);
+
+    await parentLink.click();
+    await expect(page).toHaveURL(new RegExp(`#/runs/${parentRunId}$`));
+    await expect(page.getByTestId("run-child-link")).toBeVisible();
+  } finally {
+    await request.delete(`/api/workflows/${parentName}`);
+    await request.delete(`/api/workflows/${childName}`);
   }
 });
 

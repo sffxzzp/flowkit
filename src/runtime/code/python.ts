@@ -140,30 +140,33 @@ async function pythonInterpreter(
       }
     }
 
-    const installed = existsSync(marker)
-      ? new Set(readFileSync(marker, "utf8").split("\n").filter(Boolean))
-      : new Set<string>();
-    const missing = packages.filter((name) => !installed.has(name));
-    if (missing.length === 0) return python;
+    return withLock("python-pip", async () => {
+      // Re-check inside the lock so concurrent runs install each package once.
+      const installed = existsSync(marker)
+        ? new Set(readFileSync(marker, "utf8").split("\n").filter(Boolean))
+        : new Set<string>();
+      const missing = packages.filter((name) => !installed.has(name));
+      if (missing.length === 0) return python;
 
-    input.log(`installing PyPI packages: ${missing.map(describePackage).join(", ")}`);
-    const install = await runProcess(python, ["-m", "pip", "install", "--quiet", ...missing], {
-      cwd: dataDir(),
-      env: process.env,
-      timeoutMs: 240_000,
-      signal: input.signal,
-    });
-    if (install.code !== 0) {
-      input.log(
-        `pip install failed for ${missing.map(describePackage).join(", ")}: ${install.stderr.trim().slice(0, 800)}`,
-        "error"
-      );
+      input.log(`installing PyPI packages: ${missing.map(describePackage).join(", ")}`);
+      const install = await runProcess(python, ["-m", "pip", "install", "--quiet", ...missing], {
+        cwd: dataDir(),
+        env: process.env,
+        timeoutMs: 240_000,
+        signal: input.signal,
+      });
+      if (install.code !== 0) {
+        input.log(
+          `pip install failed for ${missing.map(describePackage).join(", ")}: ${install.stderr.trim().slice(0, 800)}`,
+          "error"
+        );
+        return python;
+      }
+      if (install.stderr.trim()) input.log(install.stderr.trim().slice(0, 800), "warn");
+
+      writeFileSync(marker, [...new Set([...packages, ...installed])].join("\n"), "utf8");
       return python;
-    }
-    if (install.stderr.trim()) input.log(install.stderr.trim().slice(0, 800), "warn");
-
-    writeFileSync(marker, [...new Set([...packages, ...installed])].join("\n"), "utf8");
-    return python;
+    });
   });
 }
 

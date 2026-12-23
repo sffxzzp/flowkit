@@ -11,6 +11,7 @@ export interface RunRecord {
   event: string | null;
   error: string | null;
   attempts: number;
+  parent_run_id?: string | null;
 }
 
 export interface RunLog {

@@ -69,7 +69,7 @@ export interface ServerContext {
   actor: string;
   authEnabled: boolean;
   activeStreams: Set<ServerResponse>;
-  emitter: (name: string, payload: unknown) => string[];
+  emitter: (name: string, payload: unknown, meta?: { parentRunId?: string }) => string[];
   describe: (workflow: Workflow) => WorkflowView;
   findWorkflow: (name: string) => Workflow | undefined;
   requireWorkflow: (res: ServerResponse, name: string) => Workflow | undefined;

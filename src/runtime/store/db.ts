@@ -13,10 +13,12 @@ CREATE TABLE IF NOT EXISTS runs (
   duration_ms INTEGER,
   event TEXT,
   error TEXT,
-  attempts INTEGER NOT NULL DEFAULT 0
+  attempts INTEGER NOT NULL DEFAULT 0,
+  parent_run_id TEXT
 );
 CREATE INDEX IF NOT EXISTS runs_by_workflow ON runs (workflow, started_at DESC);
 CREATE INDEX IF NOT EXISTS runs_by_status ON runs (status, started_at DESC);
+CREATE INDEX IF NOT EXISTS runs_by_parent ON runs (parent_run_id);
 
 CREATE TABLE IF NOT EXISTS run_logs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -201,6 +203,10 @@ export class StoreDb {
     if (!runCols.has("attempts")) {
       this.db.exec("ALTER TABLE runs ADD COLUMN attempts INTEGER NOT NULL DEFAULT 0");
     }
+    if (!runCols.has("parent_run_id")) {
+      this.db.exec("ALTER TABLE runs ADD COLUMN parent_run_id TEXT");
+    }
+    this.db.exec("CREATE INDEX IF NOT EXISTS runs_by_parent ON runs (parent_run_id)");
 
     const kvCols = this.columns("kv");
     if (kvCols.has("workflow")) {
@@ -320,7 +326,7 @@ export class StoreDb {
       `);
     }
 
-    this.db.exec("PRAGMA user_version = 4;");
+    this.db.exec("PRAGMA user_version = 5;");
   }
 
   transaction<T>(fn: () => T): T {

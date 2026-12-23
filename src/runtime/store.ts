@@ -83,6 +83,7 @@ export class Store {
     startedAt: string;
     event: Event;
     status?: "running" | "queued";
+    parentRunId?: string | null;
   }): void {
     this.runs.createRun(input);
   }
@@ -156,6 +157,10 @@ export class Store {
 
   countRuns(input: { workflow?: string; status?: string; query?: string } = {}): number {
     return this.runs.countRuns(input);
+  }
+
+  listChildRuns(parentRunId: string): RunRecord[] {
+    return this.runs.listChildRuns(parentRunId);
   }
 
   listUnfinishedRuns(): RunRecord[] {

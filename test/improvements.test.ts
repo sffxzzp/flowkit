@@ -838,9 +838,23 @@ test("built-in http step executes request with steps and secrets interpolation",
 });
 
 test("auth rate limiter blocks repeated failed logins per IP with 429 and Retry-After", async () => {
-  const badIp = "203.0.113.42";
-  for (let i = 0; i < 2; i += 1) {
-    const res = await fetch(`${base}/auth/login`, {
+  // Proxy headers are honored only when FLOWKIT_TRUST_PROXY is enabled.
+  const prevTrust = process.env.FLOWKIT_TRUST_PROXY;
+  process.env.FLOWKIT_TRUST_PROXY = "1";
+  try {
+    const badIp = "203.0.113.42";
+    for (let i = 0; i < 2; i += 1) {
+      const res = await fetch(`${base}/auth/login`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/x-www-form-urlencoded",
+          "x-forwarded-for": badIp,
+        },
+        body: "token=wrong-token",
+      });
+      assert.equal(res.status, 401);
+    }
+    const blocked = await fetch(`${base}/auth/login`, {
       method: "POST",
       headers: {
         "content-type": "application/x-www-form-urlencoded",
@@ -848,42 +862,36 @@ test("auth rate limiter blocks repeated failed logins per IP with 429 and Retry-
       },
       body: "token=wrong-token",
     });
-    assert.equal(res.status, 401);
+    assert.equal(blocked.status, 429);
+    assert.ok(Number(blocked.headers.get("retry-after")) >= 295);
+
+    // Even a valid token from the blocked IP stays blocked until Retry-After elapses.
+    const stillBlocked = await fetch(`${base}/auth/login`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        "x-forwarded-for": badIp,
+      },
+      body: `token=${encodeURIComponent(TOKEN)}`,
+      redirect: "manual",
+    });
+    assert.equal(stillBlocked.status, 429);
+
+    // Another IP is unaffected.
+    const otherIp = await fetch(`${base}/auth/login`, {
+      method: "POST",
+      headers: {
+        "content-type": "application/x-www-form-urlencoded",
+        "x-forwarded-for": "198.51.100.7",
+      },
+      body: `token=${encodeURIComponent(TOKEN)}`,
+      redirect: "manual",
+    });
+    assert.equal(otherIp.status, 303);
+  } finally {
+    if (prevTrust === undefined) delete process.env.FLOWKIT_TRUST_PROXY;
+    else process.env.FLOWKIT_TRUST_PROXY = prevTrust;
   }
-  const blocked = await fetch(`${base}/auth/login`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/x-www-form-urlencoded",
-      "x-forwarded-for": badIp,
-    },
-    body: "token=wrong-token",
-  });
-  assert.equal(blocked.status, 429);
-  assert.ok(Number(blocked.headers.get("retry-after")) >= 295);
-
-  // Even a valid token from the blocked IP stays blocked until Retry-After elapses.
-  const stillBlocked = await fetch(`${base}/auth/login`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/x-www-form-urlencoded",
-      "x-forwarded-for": badIp,
-    },
-    body: `token=${encodeURIComponent(TOKEN)}`,
-    redirect: "manual",
-  });
-  assert.equal(stillBlocked.status, 429);
-
-  // Another IP is unaffected.
-  const otherIp = await fetch(`${base}/auth/login`, {
-    method: "POST",
-    headers: {
-      "content-type": "application/x-www-form-urlencoded",
-      "x-forwarded-for": "198.51.100.7",
-    },
-    body: `token=${encodeURIComponent(TOKEN)}`,
-    redirect: "manual",
-  });
-  assert.equal(otherIp.status, 303);
 });
 
 test("renameWorkflow migrates data, runs, events, hooks, snapshots, and rejects conflicts", async () => {

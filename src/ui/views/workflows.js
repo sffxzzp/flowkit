@@ -5,6 +5,11 @@ import {
   state,
 } from "../lib/api.js";
 import {
+  buildTemplatePayload,
+  templateDescription,
+  templateList,
+} from "../lib/templates.js";
+import {
   confirmDialog,
   copyText,
   download,
@@ -522,7 +527,15 @@ async function openNewWorkflow() {
   if (document.getElementById("dlg")?.open && document.getElementById("nw-name")) return;
   let created = "";
   const categories = existingCategories();
+  const templateOptions = templateList()
+    .map((tpl) => `<option value="${h(tpl.id)}">${h(tpl.name)}</option>`)
+    .join("");
   const body = `
+    <div class="field">
+      <label for="nw-template">${h(t("workflows.templateLabel"))}</label>
+      <select id="nw-template" data-testid="new-wf-template">${templateOptions}</select>
+      <div class="hint" id="nw-template-desc">${h(templateDescription("blank"))}</div>
+    </div>
     <div class="field">
       <label for="nw-name">${h(t("workflows.nameLabel"))}</label>
       <input id="nw-name" data-testid="new-workflow-name" type="text" placeholder="${h(t("workflows.namePlaceholder"))}" autocomplete="off">
@@ -540,16 +553,8 @@ async function openNewWorkflow() {
       <label for="nw-description">${h(t("workflows.descriptionLabel"))}</label>
       <input id="nw-description" type="text" placeholder="${h(t("workflows.descriptionPlaceholder"))}">
     </div>
-    <div class="field">
-      <label for="nw-template">${h(t("workflows.templateLabel"))}</label>
-      <select id="nw-template" data-testid="new-workflow-template">
-        <option value="blank">${h(t("workflows.templateBlank"))}</option>
-        <option value="webhook">${h(t("workflows.templateWebhook"))}</option>
-        <option value="cron">${h(t("workflows.templateCron"))}</option>
-      </select>
-    </div>
     <div class="banner info">${h(t("workflows.createHint"))}</div>`;
-  const result = await openDialog(
+  const dialogPromise = openDialog(
     t("workflows.createTitle"),
     body,
     [
@@ -565,21 +570,54 @@ async function openNewWorkflow() {
           if (!inputName) {
             throw new Error(t("workflows.invalidName"));
           }
+          const category = document.getElementById("nw-category").value.trim();
+          const description = document.getElementById("nw-description").value.trim();
+          const templateId = document.getElementById("nw-template").value;
           const isAsciiSlug = /^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(inputName);
-          const payload = {
-            name: slug || inputName,
-            displayName: slug || !isAsciiSlug ? inputName : undefined,
-            category: document.getElementById("nw-category").value.trim() || undefined,
-            description: document.getElementById("nw-description").value.trim(),
-            template: document.getElementById("nw-template").value,
-          };
-          const res = await api("/api/workflows", "POST", payload);
-          created = res?.name || payload.name;
+          if (templateId === "blank") {
+            const payload = {
+              name: slug || inputName,
+              displayName: slug || !isAsciiSlug ? inputName : undefined,
+              category: category || undefined,
+              description,
+              template: templateId,
+            };
+            const res = await api("/api/workflows", "POST", payload);
+            created = res?.name || payload.name;
+            return;
+          }
+          let name = slug || inputName;
+          let displayName = slug || !isAsciiSlug ? inputName : undefined;
+          if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]*$/.test(name)) {
+            if (!displayName) displayName = name;
+            const slugBase = name
+              .toLowerCase()
+              .replace(/[^a-z0-9_-]+/g, "-")
+              .replace(/^-+|-+$/g, "")
+              .slice(0, 32);
+            name = slugBase && /^[a-z0-9]/.test(slugBase)
+              ? slugBase
+              : `wf-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+          }
+          const payload = buildTemplatePayload(templateId, {
+            name,
+            displayName,
+            category: category || undefined,
+            description: description || undefined,
+          });
+          const res = await api("/api/workflows/import", "POST", payload);
+          created = res?.name || name;
         },
       },
     ],
     { testid: "new-workflow-dialog" }
   );
+  const templateSelect = document.getElementById("nw-template");
+  templateSelect?.addEventListener("change", () => {
+    const hint = document.getElementById("nw-template-desc");
+    if (hint) hint.textContent = templateDescription(templateSelect.value);
+  });
+  const result = await dialogPromise;
   if (result === "ok" && created) {
     toast(t("workflows.created"));
     await refreshHealth();

@@ -1,9 +1,11 @@
+import { randomUUID } from "node:crypto";
 import { createReadStream, existsSync, readFileSync, unlinkSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
 import type { Event } from "../../sdk/types.ts";
 import { globalQueueStats, newEventId, queueSnapshot } from "../../runtime/dispatch.ts";
 import { pruneRuntime, retentionFor } from "../../runtime/maintenance.ts";
+import { sendTestWebhook } from "../../runtime/notify.ts";
 import { dataDir } from "../../runtime/paths.ts";
 import { detectRuntimes } from "../../runtime/runtimes.ts";
 import { cronNextRuns } from "../../runtime/scheduler.ts";
@@ -176,12 +178,32 @@ export function registerSystemRoutes(router: Router<RouteRequest>): void {
     sendJson(res, 200, { ok: true });
   });
 
+  router.post("/api/settings/test-webhook", "/api/settings/test-webhook", async ({ req, res, ctx }) => {
+    const body = await readJson(req).catch(() => null);
+    const provided = body && typeof body.url === "string" ? body.url.trim() : "";
+    const url = provided || (ctx.runtime.store.getSetting("error_webhook") ?? "").trim();
+    if (!url) {
+      sendJson(res, 200, { ok: false, status: 0, error: "webhook URL is empty" });
+      return;
+    }
+    const result = await sendTestWebhook(url);
+    if (result.ok) {
+      sendJson(res, 200, { ok: true, status: result.status });
+    } else {
+      sendJson(res, 200, {
+        ok: false,
+        status: result.status,
+        error: result.body || `HTTP ${result.status}`,
+      });
+    }
+  });
+
   router.post("/api/maintenance/prune", "/api/maintenance/prune", ({ res, ctx }) => {
     sendJson(res, 200, { pruned: pruneRuntime(ctx.runtime) });
   });
 
   router.get("/api/backup", "/api/backup", ({ res, ctx }) => {
-    const temp = join(dataDir(), `backup-${Date.now()}.db`);
+    const temp = join(dataDir(), `backup-${Date.now()}-${randomUUID().slice(0, 8)}.db`);
     let cleaned = false;
     const cleanup = (): void => {
       if (cleaned) return;
@@ -335,7 +357,8 @@ export async function handleWebhookRequest(
     return;
   }
 
-  sendJson(res, result.status === "succeeded" ? 200 : 500, {
+  const ok = result.status === "succeeded" || result.status === "exited";
+  sendJson(res, ok ? 200 : 500, {
     runId: result.id,
     status: result.status,
     error: result.error ?? null,

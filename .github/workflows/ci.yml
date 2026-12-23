@@ -31,6 +31,9 @@ jobs:
       - name: Check i18n keys
         run: bun run check:i18n
 
+      - name: Check UI editor bundle freshness
+        run: bun run check:bundle
+
       - name: Build UI editor bundle
         run: bun run build:ui
 
