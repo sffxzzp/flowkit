@@ -5,6 +5,7 @@ import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { afterAll, beforeAll, test } from "bun:test";
+import { createLocalMcpBackend } from "../src/mcp/local.ts";
 import { parseRss } from "../src/runtime/poll-parse.ts";
 import { drainDispatchedRuns } from "../src/runtime/dispatch.ts";
 import { loadRuntimeWorkflows, openRuntime, type Runtime } from "../src/runtime/runtime.ts";
@@ -868,6 +869,12 @@ test("MCP stdio transport speaks JSON-RPC 2.0 and exposes the 10 tools end to en
   env.FLOWKIT_WORKFLOWS = childWorkflows;
   delete env.FLOWKIT_TOKEN;
   delete env.FLOWKIT_URL;
+  // A code-first workflow for get_workflow preview parity checks.
+  writeFileSync(
+    join(childWorkflows, "stdio-codeonly.ts"),
+    `export default {\n  name: "stdio-codeonly",\n  triggers: [{ type: "manual" }],\n  run: async ({ $ }) => {\n    $.export("ran", true);\n  },\n};\n`,
+    "utf8"
+  );
 
   const child: ChildProcessWithoutNullStreams = spawn(process.execPath, ["src/cli.ts", "mcp"], {
     cwd: process.cwd(),
@@ -954,6 +961,18 @@ test("MCP stdio transport speaks JSON-RPC 2.0 and exposes the 10 tools end to en
       assert.equal(typeof tool.description, "string");
     }
 
+    const codeFirstWf = parseToolContent(
+      await request("tools/call", { name: "get_workflow", arguments: { name: "stdio-codeonly" } })
+    );
+    assert.equal(codeFirstWf.declarative, false);
+    assert.equal(codeFirstWf.source, "stdio-codeonly.ts");
+    assert.equal(codeFirstWf.steps.length, 1);
+    assert.equal(codeFirstWf.steps[0].kind, "code");
+    assert.equal(codeFirstWf.steps[0].language, "node");
+    assert.equal(codeFirstWf.steps[0].editable, false);
+    assert.equal(codeFirstWf.steps[0].file, "stdio-codeonly.ts");
+    assert.match(codeFirstWf.steps[0].code, /stdio-codeonly/);
+
     const secretUrl = "https://hooks.example.test/secret-token-abc";
     const upsert = await request("tools/call", {
       name: "upsert_workflow",
@@ -967,7 +986,7 @@ test("MCP stdio transport speaks JSON-RPC 2.0 and exposes the 10 tools end to en
           {
             name: "hello",
             language: "node",
-            code: "export default defineComponent({ async run({ $, steps }) { $.log('mcp hello'); return { ok: true, value: 7, payload: steps.trigger.event }; } });",
+            code: "export default defineComponent({ async run({ $, steps }) { $.log('mcp hello'); $.export('marker', 'stdio-extra'); return { ok: true, value: 7, payload: steps.trigger.event }; } });",
           },
         ],
         muteAlerts: true,
@@ -1000,6 +1019,10 @@ test("MCP stdio transport speaks JSON-RPC 2.0 and exposes the 10 tools end to en
     assert.equal(runData.status, "succeeded");
     assert.match(runData.runId, /^run_/);
     assert.equal(runData.waited, true);
+    assert.equal(runData.exports.hello.marker, "stdio-extra");
+    assert.equal(runData.exports.hello.$return_value.ok, true);
+    assert.equal(runData.exports.hello.$return_value.value, 7);
+    assert.equal(runData.exports.hello.$return_value.payload.from, "stdio");
 
     const runDetail = await request("tools/call", {
       name: "get_run",
@@ -1007,6 +1030,7 @@ test("MCP stdio transport speaks JSON-RPC 2.0 and exposes the 10 tools end to en
     });
     const runDetailData = parseToolContent(runDetail);
     assert.equal(runDetailData.run.status, "succeeded");
+    assert.deepEqual(runDetailData.exports, runData.exports);
     assert.equal(runDetailData.steps[0].step, "hello");
     assert.equal(runDetailData.steps[0].data.$return_value.value, 7);
     assert.equal(runDetailData.steps[0].data.$return_value.payload.from, "stdio");
@@ -1180,12 +1204,12 @@ test("POST /api/mcp reuses auth and supports initialize, notification 202, tools
       {
         name: "echo",
         language: "node",
-        code: "export default defineComponent({ async run({ steps }) { return { got: steps.trigger.event }; } });",
+        code: "export default defineComponent({ async run({ $, steps }) { $.export('source', 'http-mcp'); return { got: steps.trigger.event }; } });",
       },
     ],
-    muteAlerts: true,
-    errorWebhook: secretUrl,
-  });
+      muteAlerts: true,
+      errorWebhook: secretUrl,
+    });
   const upsertData = parseToolContent(upsert.body);
   assert.equal(upsertData.created, true);
   assert.equal(upsertData.workflow.muteAlerts, true);
@@ -1205,13 +1229,25 @@ test("POST /api/mcp reuses auth and supports initialize, notification 202, tools
   });
   const runData = parseToolContent(run.body);
   assert.equal(runData.status, "succeeded");
+  assert.equal(runData.exports.echo.source, "http-mcp");
+  assert.equal(runData.exports.echo.$return_value.got.hello, "http");
   const detail = await callTool("get_run", { id: runData.runId });
   const detailData = parseToolContent(detail.body);
   assert.equal(detailData.run.status, "succeeded");
+  assert.deepEqual(detailData.exports, runData.exports);
   assert.equal(detailData.steps[0].data.$return_value.got.hello, "http");
   assert.ok(Array.isArray(detailData.logs));
   assert.equal(detailData.parentRun, null);
   assert.deepEqual(detailData.childRuns, []);
+
+  // The REST run detail exposes the same exports, with a step-map fallback for older rows.
+  const restDetail = await call(`/api/runs/${runData.runId}`);
+  assert.deepEqual(restDetail.body.exports, runData.exports);
+  runtime.store.db.query("DELETE FROM run_custom_exports WHERE run_id = ?").run(runData.runId);
+  const legacyDetail = await call(`/api/runs/${runData.runId}`);
+  assert.equal(legacyDetail.body.exports.echo.source, "http-mcp");
+  assert.equal(legacyDetail.body.exports.echo.$return_value.got.hello, "http");
+  assert.equal("echo" in legacyDetail.body.exports, true);
 
   const listRuns = parseToolContent(
     (await callTool("list_runs", { workflow: "mcp-http-wf", limit: 10 })).body
@@ -1297,6 +1333,24 @@ test("POST /api/mcp reuses auth and supports initialize, notification 202, tools
 test("remote MCP mode proxies REST and keeps upsert atomic, payloads intact, and secrets hidden", async () => {
   const remoteData = join(root, "remote-mcp-data");
   mkdirSync(remoteData, { recursive: true });
+  await importWorkflow({
+    name: "mcp-wait-suspend",
+    triggers: [{ type: "manual" }],
+    steps: [
+      {
+        name: "prepare",
+        language: "node",
+        code: "export default defineComponent({ async run() { return { ready: true }; } });",
+      },
+      { name: "pause", kind: "delay", delayMs: 6000 },
+    ],
+  });
+  writeFileSync(
+    join(workflowsDir, "remote-codeonly.ts"),
+    `export default {\n  name: "remote-codeonly",\n  triggers: [{ type: "manual" }],\n  run: async ({ $ }) => {\n    $.export("ran", true);\n  },\n};\n`,
+    "utf8"
+  );
+  await loadRuntimeWorkflows(runtime);
   const env: NodeJS.ProcessEnv = { ...process.env };
   env.FLOWKIT_DATA_DIR = remoteData;
   env.FLOWKIT_WORKFLOWS = join(root, "remote-mcp-workflows");
@@ -1368,6 +1422,44 @@ test("remote MCP mode proxies REST and keeps upsert atomic, payloads intact, and
     });
     assert.equal(init.result.protocolVersion, "2024-11-05");
 
+    // Local and remote MCP must return identical get_workflow payloads, including
+    // the read-only source preview for code-first workflows.
+    const localBackend = createLocalMcpBackend(runtime, {
+      reload: async () => {
+        await loadRuntimeWorkflows(runtime);
+      },
+    });
+    const codeFirstLocal = JSON.parse(JSON.stringify(await localBackend.getWorkflow("remote-codeonly")));
+    const codeFirstRemote = parseToolContent(
+      await callRemoteTool("get_workflow", { name: "remote-codeonly" })
+    );
+
+    // Suspended runs are terminal for wait results: duration and exports must match local mode.
+    const localSuspend = (await localBackend.runWorkflow({
+      name: "mcp-wait-suspend",
+      wait: true,
+    })) as any;
+    assert.equal(localSuspend.status, "suspended");
+    assert.equal(typeof localSuspend.durationMs, "number");
+    const remoteSuspend = parseToolContent(
+      await callRemoteTool("run_workflow", { name: "mcp-wait-suspend", wait: true })
+    );
+    assert.equal(remoteSuspend.status, "suspended");
+    assert.equal(typeof remoteSuspend.durationMs, "number");
+    assert.equal(remoteSuspend.error, null);
+    assert.deepEqual(remoteSuspend.exports, localSuspend.exports);
+    assert.equal(remoteSuspend.exports.prepare.$return_value.ready, true);
+    const suspendDetail = await call(`/api/runs/${remoteSuspend.runId}`);
+    assert.equal(suspendDetail.body.run.duration_ms, remoteSuspend.durationMs);
+    assert.equal(codeFirstRemote.declarative, false);
+    assert.equal(codeFirstRemote.steps.length, 1);
+    assert.equal(codeFirstRemote.steps[0].kind, "code");
+    assert.equal(codeFirstRemote.steps[0].language, "node");
+    assert.equal(codeFirstRemote.steps[0].editable, false);
+    assert.equal(codeFirstRemote.steps[0].file, "remote-codeonly.ts");
+    assert.match(codeFirstRemote.steps[0].code, /remote-codeonly/);
+    assert.deepEqual(codeFirstRemote, codeFirstLocal);
+
     const listed = await callRemoteTool("list_workflows", {});
     const listedData = parseToolContent(listed);
     const httpWf = listedData.find((wf: any) => wf.name === "mcp-http-wf");
@@ -1393,7 +1485,7 @@ test("remote MCP mode proxies REST and keeps upsert atomic, payloads intact, and
         {
           name: "echo",
           language: "node",
-          code: "export default defineComponent({ async run({ steps }) { return { got: steps.trigger.event }; } });",
+          code: "export default defineComponent({ async run({ $, steps }) { $.export('remoteFlag', true); return { got: steps.trigger.event }; } });",
         },
       ],
       muteAlerts: true,
@@ -1412,13 +1504,24 @@ test("remote MCP mode proxies REST and keeps upsert atomic, payloads intact, and
     });
     const runData = parseToolContent(run);
     assert.equal(runData.status, "succeeded");
+    assert.equal(runData.exports.echo.remoteFlag, true);
+    assert.equal(runData.exports.echo.$return_value.got, "hello-remote");
     const detail = await callRemoteTool("get_run", { id: runData.runId });
     const detailData = parseToolContent(detail);
+    assert.deepEqual(detailData.exports, runData.exports);
     assert.equal(detailData.steps[0].data.$return_value.got, "hello-remote");
 
     const got = await callRemoteTool("get_workflow", { name: "mcp-remote-wf" });
     assert.equal(got.result.content[0].text.includes(remoteSecret), false);
     assert.equal(parseToolContent(got).errorWebhookConfigured, true);
+    const remoteWfLocal = JSON.parse(JSON.stringify(await localBackend.getWorkflow("mcp-remote-wf")));
+    assert.deepEqual(parseToolContent(got), remoteWfLocal);
+
+    const codeFirstRun = parseToolContent(
+      await callRemoteTool("run_workflow", { name: "remote-codeonly", wait: true })
+    );
+    assert.equal(codeFirstRun.status, "succeeded");
+    assert.deepEqual(codeFirstRun.exports, { ran: true });
   } finally {
     child.kill();
     await new Promise<void>((resolveExit) => {

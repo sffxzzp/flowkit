@@ -178,6 +178,7 @@ export interface RunDetailPayload {
   run: RunRecord;
   steps: Array<Omit<StepRecord, "data"> & { data: unknown }>;
   logs: RunLog[];
+  exports: Record<string, unknown>;
   parentRun: {
     id: string;
     workflow: string;
@@ -229,10 +230,18 @@ export function runDetail(store: Store, id: string): RunDetailPayload | undefine
     startedAt: child.started_at,
     durationMs: child.duration_ms,
   }));
+  // Rebuild the step-name exports map from persisted step outputs, then layer
+  // any workflow-level custom exports on top (covers quoted overrides too).
+  const exports: Record<string, unknown> = {};
+  for (const step of detail.steps) {
+    if (step.status === "succeeded") exports[step.step] = parseMaybe(step.data);
+  }
+  if (detail.customExports) Object.assign(exports, detail.customExports);
   return {
     run: detail.run,
     steps: detail.steps.map((step) => ({ ...step, data: parseMaybe(step.data) })),
     logs: detail.logs,
+    exports,
     parentRun,
     childRuns,
   };

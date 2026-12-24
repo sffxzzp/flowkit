@@ -1,5 +1,6 @@
 import type { WorkflowStepDef } from "../sdk/types.ts";
 import type { McpBackend, UpsertWorkflowInput } from "./tools.ts";
+import { toMcpWorkflowView } from "./views.ts";
 
 class RemoteApiError extends Error {
   status: number;
@@ -91,43 +92,26 @@ export function createRemoteMcpBackend(baseUrl: string, token?: string): McpBack
 
   const getWorkflow = async (name: string) => {
     const view = await request("GET", `/api/workflows/${encodeURIComponent(name)}`);
-    const steps = Array.isArray(view.steps)
-      ? view.steps.map((step: Record<string, unknown>) => ({
-          name: step.name,
-          kind: step.kind ?? "code",
-          language: step.language ?? "",
-          code: step.code ?? "",
-          delayMs: step.delayMs ?? null,
-          packages: step.packages ?? null,
-          env: step.env ?? null,
-          retries: step.retries ?? null,
-          timeoutMs: step.timeoutMs ?? null,
-          condition: step.condition ?? null,
-          continueOnError: Boolean(step.continueOnError),
-          editable: Boolean(step.editable),
-          file: step.file ?? null,
-        }))
-      : [];
-    return {
+    return toMcpWorkflowView({
       name: view.name,
-      displayName: view.displayName ?? null,
-      category: view.category ?? null,
-      description: view.description ?? null,
+      displayName: view.displayName,
+      category: view.category,
+      description: view.description,
       enabled: view.enabled !== false,
-      source: view.source ?? null,
+      source: view.source,
       declarative: Boolean(view.declarative),
-      triggers: view.triggers ?? [],
-      timeoutMs: view.timeoutMs ?? null,
-      retries: view.retries ?? null,
-      concurrency: view.concurrency ?? null,
-      maxQueue: view.maxQueue ?? null,
-      syncResponse: view.syncResponse ?? null,
+      triggers: view.triggers,
+      timeoutMs: view.timeoutMs,
+      retries: view.retries,
+      concurrency: view.concurrency,
+      maxQueue: view.maxQueue,
+      syncResponse: view.syncResponse,
       muteAlerts: view.muteAlerts === true,
       errorWebhookConfigured: Boolean(view.errorWebhook),
       activeVersion: view.activeVersion ?? null,
-      versionCount: view.versionCount ?? 0,
-      steps,
-    };
+      versionCount: view.versionCount,
+      steps: view.steps,
+    });
   };
 
   const listWorkflows = async () => {
@@ -254,21 +238,39 @@ export function createRemoteMcpBackend(baseUrl: string, token?: string): McpBack
     if (!runId) throw new Error("flowkit did not return a runId");
     if (!input.wait) return { runId, waited: false, status: "queued" };
     const deadline = Date.now() + 120_000;
+    let latest: any = null;
     while (Date.now() < deadline) {
       const detail = await request("GET", `/api/runs/${encodeURIComponent(runId)}`);
+      latest = detail;
       const status = String(detail?.run?.status ?? "");
       if (TERMINAL.has(status)) {
+        const exports =
+          detail.exports && typeof detail.exports === "object" && !Array.isArray(detail.exports)
+            ? (detail.exports as Record<string, unknown>)
+            : {};
         return {
           runId,
           waited: true,
           status,
           durationMs: detail.run.duration_ms ?? null,
           error: detail.run.error ?? null,
+          exports,
         };
       }
       await new Promise((resolveWait) => setTimeout(resolveWait, 250));
     }
-    return { runId, waited: true, status: "timeout", error: "timed out waiting for the run" };
+    return {
+      runId,
+      waited: true,
+      status: "timeout",
+      durationMs: latest?.run?.duration_ms ?? null,
+      error: "timed out waiting for the run",
+      // Report the exports observed on the last poll, not a fabricated empty map.
+      exports:
+        latest?.exports && typeof latest.exports === "object" && !Array.isArray(latest.exports)
+          ? latest.exports
+          : {},
+    };
   };
 
   const listRuns = async (input: { workflow?: string; status?: string; limit?: number; offset?: number }) => {

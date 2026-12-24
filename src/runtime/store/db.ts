@@ -48,6 +48,11 @@ CREATE TABLE IF NOT EXISTS step_meta (
   PRIMARY KEY (run_id, step)
 );
 
+CREATE TABLE IF NOT EXISTS run_custom_exports (
+  run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+  data TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS workflows (
   workflow TEXT PRIMARY KEY,
   display_name TEXT,
@@ -334,7 +339,7 @@ export class StoreDb {
       `);
     }
 
-    this.db.exec("PRAGMA user_version = 6;");
+    this.db.exec("PRAGMA user_version = 7;");
   }
 
   transaction<T>(fn: () => T): T {

@@ -84,7 +84,13 @@ export class RunRepo {
       .run(id);
   }
 
-  markRunSuspended(id: string): void {
+  markRunSuspended(id: string, durationMs?: number): void {
+    if (typeof durationMs === "number" && Number.isFinite(durationMs)) {
+      this.db
+        .query("UPDATE runs SET status = 'suspended', finished_at = NULL, duration_ms = ? WHERE id = ?")
+        .run(durationMs, id);
+      return;
+    }
     this.db
       .query("UPDATE runs SET status = 'suspended', finished_at = NULL WHERE id = ?")
       .run(id);
@@ -153,7 +159,13 @@ export class RunRepo {
       .run(runId, step, language ?? null, source);
   }
 
-  getRun(id: string): { run: RunRecord; steps: StepRecord[]; logs: RunLog[] } | undefined {
+  getRun(id: string): {
+    run: RunRecord;
+    steps: StepRecord[];
+    logs: RunLog[];
+    /** Workflow-level exports that are not step outputs (e.g. code-first $.export). */
+    customExports?: Record<string, unknown>;
+  } | undefined {
     const run = this.db.query<RunRecord, [string]>("SELECT * FROM runs WHERE id = ?").get(id);
     if (!run) return undefined;
     const steps = this.db
@@ -168,7 +180,23 @@ export class RunRepo {
         "SELECT id, ts, step, level, message FROM run_logs WHERE run_id = ? ORDER BY id"
       )
       .all(id);
-    return { run, steps, logs };
+    const exportRow = this.db
+      .query<{ data: string }, [string]>("SELECT data FROM run_custom_exports WHERE run_id = ?")
+      .get(id);
+    const parsed = exportRow ? fromJson<Record<string, unknown>>(exportRow.data) : undefined;
+    const customExports =
+      parsed && typeof parsed === "object" && !Array.isArray(parsed) ? parsed : undefined;
+    return { run, steps, logs, ...(customExports ? { customExports } : {}) };
+  }
+
+  /** Persist only exports that differ from step outputs; step values live in step_exports. */
+  saveRunCustomExports(runId: string, exports: Record<string, unknown>): void {
+    this.db
+      .query(
+        `INSERT INTO run_custom_exports (run_id, data) VALUES (?, ?)
+         ON CONFLICT(run_id) DO UPDATE SET data = excluded.data`
+      )
+      .run(runId, toJson(exports));
   }
 
   listRuns(workflow?: string, limit = 50): RunRecord[] {
@@ -434,6 +462,7 @@ export class RunRepo {
           "DELETE FROM run_logs WHERE run_id NOT IN (SELECT id FROM runs);" +
             "DELETE FROM step_exports WHERE run_id NOT IN (SELECT id FROM runs);" +
             "DELETE FROM step_meta WHERE run_id NOT IN (SELECT id FROM runs);" +
+            "DELETE FROM run_custom_exports WHERE run_id NOT IN (SELECT id FROM runs);" +
             "DELETE FROM suspensions WHERE run_id NOT IN (SELECT id FROM runs);"
         );
       }

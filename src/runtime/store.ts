@@ -110,8 +110,8 @@ export class Store {
     this.runs.markRunRunning(id);
   }
 
-  markRunSuspended(id: string): void {
-    this.runs.markRunSuspended(id);
+  markRunSuspended(id: string, durationMs?: number): void {
+    this.runs.markRunSuspended(id, durationMs);
   }
 
   getRunStatus(id: string): string | undefined {
@@ -141,8 +141,17 @@ export class Store {
     this.runs.saveStepMeta(runId, step, language, source);
   }
 
-  getRun(id: string): { run: RunRecord; steps: StepRecord[]; logs: RunLog[] } | undefined {
+  getRun(id: string): {
+    run: RunRecord;
+    steps: StepRecord[];
+    logs: RunLog[];
+    customExports?: Record<string, unknown>;
+  } | undefined {
     return this.runs.getRun(id);
+  }
+
+  saveRunCustomExports(runId: string, exports: Record<string, unknown>): void {
+    this.runs.saveRunCustomExports(runId, exports);
   }
 
   listRuns(workflow?: string, limit = 50): RunRecord[] {

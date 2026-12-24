@@ -13,7 +13,9 @@ import {
   optionalNumber,
   validateTriggers,
 } from "../server/context.ts";
+import { workflowStepViews } from "../runtime/step-views.ts";
 import type { McpBackend, UpsertWorkflowInput } from "./tools.ts";
+import { toMcpWorkflowView } from "./views.ts";
 
 export type Emitter = (name: string, payload: unknown, meta?: { parentRunId?: string }) => string[];
 
@@ -48,27 +50,26 @@ export function createLocalMcpBackend(runtime: Runtime, options: LocalMcpOptions
   const getWorkflow = (name: string) => {
     const workflow = findWorkflow(name);
     const meta = runtime.store.getWorkflowMeta(name);
-    const steps = workflow.declarative ? readSteps(runtime.store, name) : workflow.steps ?? [];
-    return {
+    return toMcpWorkflowView({
       name: workflow.name,
-      displayName: workflow.displayName ?? null,
-      category: workflow.category ?? null,
-      description: workflow.description ?? null,
+      displayName: workflow.displayName,
+      category: workflow.category,
+      description: workflow.description,
       enabled: workflow.enabled !== false,
-      source: workflow.source ?? null,
+      source: workflow.source,
       declarative: Boolean(workflow.declarative),
       triggers: workflow.triggers,
-      timeoutMs: workflow.timeoutMs ?? null,
-      retries: workflow.retries ?? null,
-      concurrency: workflow.concurrency ?? null,
-      maxQueue: workflow.maxQueue ?? null,
-      syncResponse: workflow.syncResponse ?? null,
+      timeoutMs: workflow.timeoutMs,
+      retries: workflow.retries,
+      concurrency: workflow.concurrency,
+      maxQueue: workflow.maxQueue,
+      syncResponse: workflow.syncResponse,
       muteAlerts: workflow.muteAlerts === true,
       errorWebhookConfigured: Boolean(workflow.errorWebhook),
       activeVersion: meta?.activeVersion ?? null,
       versionCount: runtime.store.listVersions(name).length,
-      steps,
-    };
+      steps: workflowStepViews(runtime, workflow),
+    });
   };
 
   const listWorkflows = () =>

@@ -244,6 +244,7 @@ export async function execute(
 
   if (isCancelled(id)) {
     log(undefined, "warn", "cancelled before start");
+    store.saveRunCustomExports(id, {});
     store.finishRun({
       id,
       status: "cancelled",
@@ -607,8 +608,15 @@ export async function execute(
   if (status !== "suspended") store.deleteSuspension(id);
 
   const durationMs = Date.now() - started;
+  // Persist only workflow-level exports that are not step outputs; the rest are
+  // rebuilt from step_exports. Save before the status flips so waiters see them.
+  const customExports: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(exports)) {
+    if (steps[key] !== value) customExports[key] = value;
+  }
+  store.saveRunCustomExports(id, customExports);
   if (status === "suspended") {
-    store.markRunSuspended(id);
+    store.markRunSuspended(id, durationMs);
   } else {
     store.finishRun({
       id,
