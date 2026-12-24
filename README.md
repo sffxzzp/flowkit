@@ -21,9 +21,12 @@ A self-hosted alternative to **Pipedream Workflows**. Run Pipedream-style automa
   - **Delay** (durable waits ≥ 5s persist in SQLite and resume after restarts)
 - **Data Stores**: per-workflow persistent key-value store (`$.store` / `pd.store`) with optional TTL, atomic `incr`, `setIfAbsent`, `mget` and `mset`, prefix `keys()`, REST API, and a Data Store UI with TTL editing, search, and CSV export/import.
 - **Portable bundles**: export and import declarative workflows (optionally with Data Store records) from the Workflows UI, CLI (`flowkit bundle`), or HTTP API. Conflict modes are `skip`, `overwrite`, and `error`. Bundles never include secrets or run history.
-- **Flexible triggers**: Webhooks (`/hooks/<name>` with optional HMAC-SHA256 verification and idempotency keys), Cron (preset & IANA timezone pickers + catch-up), HTTP Poll (with dedupe), internal Events, and Manual runs.
+- **Operations Dashboard**: `#/` (and `#/dashboard`) shows 4 KPI cards, a zero-dependency inline SVG daily stacked bar chart with hover tooltips, an unhealthy-workflow ranking, upcoming cron runs with live countdowns, and recent failures with one-click log/replay. Window switch supports `24h` / `7d` / `14d`; `GET /api/dashboard?days=1|7|14|30` feeds it. The workflow list (`#/workflows`) shows 7-day failure badges and a **Failed only** filter.
+- **Flexible triggers**: Webhooks (`/hooks/<name>` with optional HMAC-SHA256 verification and idempotency keys), Cron (preset & IANA timezone pickers + catch-up), HTTP Poll (`format: "json" | "rss" | "text"` with dedupe, RSS 2.0 / Atom parsing, and SHA-256 text-change detection), internal Events, and Manual runs.
 - **Modern bilingual IDE Builder**: Obsidian Dark / Porcelain Light themes, live 中文 / EN switching without losing drafts, CodeMirror 6 editor, non-blocking step drafts, `⌘K` command palette, drag-to-reorder steps, inline step testing, SSE live log streaming, workflow categories & Unicode display names, grid/list views with separated Active/Paused sections, and version snapshots with visual diff & rollback.
-- **Reliability**: Workflow-level default retries + per-step retry overrides with exponential backoff, per-step and whole-run timeouts (a run timeout aborts running child processes and HTTP requests), JS step conditions, filter steps, `continueOnError`, concurrency limits, bounded queues, and run cancellation. Failure webhook alerts adapt payloads for Slack, Discord, Feishu, DingTalk, and Telegram, keep generic JSON for other URLs, and can be verified with **Send test** in Settings.
+- **Reliability**: Workflow-level default retries + per-step retry overrides with exponential backoff, per-step and whole-run timeouts (a run timeout aborts running child processes and HTTP requests), JS step conditions, filter steps, `continueOnError`, concurrency limits, bounded queues, and run cancellation. Failure webhook alerts adapt payloads for Slack, Discord, Feishu, DingTalk, and Telegram, keep generic JSON for other URLs, and can be verified with **Send test** in Settings. Each workflow can also set `muteAlerts: true` (silence alerts and skip the failure streak) and its own `errorWebhook` (overrides the global URL).
+- **Secret usage tracking & webhook simulator**: `GET /api/secrets/usage` statically scans declarative step code/env and webhook trigger secrets for `{{secrets.KEY}}`, `$.secret()`, `pd.secret()`, `process.env`, `os.environ`, and `os.getenv` references (never values). The Secrets page shows clickable workflow tags and warns before deleting a referenced key. The Builder drawer has a **Simulate webhook** tab that posts a real webhook Event in dry-run mode through `POST /api/workflows/<name>/test-webhook` and shows `$.respond()` status, headers, body, step outputs, and logs.
+- **Built-in MCP server**: `flowkit mcp` (stdio) and `POST /api/mcp` expose 10 tools over JSON-RPC 2.0 (protocol `2024-11-05`) with zero dependencies. Never exposes secret values or destructive database operations.
 - **Run chains**: Runs triggered by `$.emit()` / `pd.emit()` record `parent_run_id`. Run detail (`GET /api/runs/<id>`) returns `parentRun` and `childRuns`, and the UI links both directions.
 - **Built-in templates**: New workflow dialog ships four starters: blank, Cron monitor + Data Store dedupe + notification, Webhook filter & forward, and Python scheduled script.
 - **Security & Operations**: Optional token auth (`FLOWKIT_TOKEN`) with HMAC-signed `HttpOnly` session cookies, SameSite/Origin checks, per-IP brute-force rate limiting (3 failed attempts → 5m–60m exponential backoff; proxy headers trusted only with `FLOWKIT_TRUST_PROXY=1` or on Fly.io), baseline security response headers, dual-mode Secrets (encrypted/hidden) vs visible Environment Variables, SQLite hot backup/restore, retention pruning, OpenAPI (`/api/openapi.json`), Prometheus metrics (`/metrics`), and runtime detection (`/api/health` reports Node/Python/Bash/Go availability, shown in Settings).
@@ -43,7 +46,7 @@ bun install
 bun run dev
 ```
 
-Open <http://127.0.0.1:3000/>. The first start initializes `.data/flowkit.db` and seeds example workflows from `workflows/`.
+Open <http://127.0.0.1:3000/>. The default home (`#/`) is the operations **Dashboard**; the workflow list lives at `#/workflows`. The first start initializes `.data/flowkit.db` and seeds example workflows from `workflows/`.
 
 ### Docker (Recommended for self-hosting)
 
@@ -71,12 +74,13 @@ The image bundles Bun, Python, Bash, Go, and common CLI tools under the unprivil
 
 | View / Feature | Highlights |
 | --- | --- |
-| **Workflows** | Grid & list views, category tags & filter, Unicode/Chinese display names, Active/Paused separated sections, built-in starter templates, bundle export/import, direct delete & per-workflow run history |
-| **IDE Builder** (`#/workflows/<name>`) | Left pipeline rail with inline trigger editor (friendly cron presets & timezone picker), CodeMirror 6 workbench, language switcher (auto-updates default templates, warns on custom code), visual HTTP Request, Filter & Delay editors, Inputs explorer, collapsible SSE test/run drawer |
+| **Dashboard** (`#/`, `#/dashboard`) | KPI cards, pure SVG daily run trend, unhealthy workflows, upcoming cron countdowns, recent failures with replay; `24h` / `7d` / `14d` windows and manual refresh |
+| **Workflows** (`#/workflows`) | Grid & list views, 7-day failure badges + **Failed only** filter, category tags & filter, Unicode/Chinese display names, Active/Paused separated sections, built-in starter templates, bundle export/import, direct delete & per-workflow run history |
+| **IDE Builder** (`#/workflows/<name>`) | Left pipeline rail with inline trigger editor (friendly cron presets & timezone picker, Poll `format` selector), CodeMirror 6 workbench, language switcher (auto-updates default templates, warns on custom code), visual HTTP Request, Filter & Delay editors, Inputs explorer, collapsible SSE test/run drawer with a **Simulate webhook** tab, and workflow settings for `muteAlerts` / `errorWebhook` |
 | **Runs** | Filterable run history, step timeline, live SSE logs, event payload, and parent/child run links for `$.emit()` chains |
 | **Snapshots & Diff** | Immutable version snapshots with notes, visual diff against live edits, and 1-click rollback (auto-saves a safety backup snapshot first) |
 | **Data Stores** | Per-workflow key-value records with TTL editing, search, CSV export/import, and store management |
-| **Secrets & Env** | Store encrypted **Secrets** (never returned to the browser) or visible **Environment Variables** per toggle |
+| **Secrets & Env** | Store encrypted **Secrets** (never returned to the browser) or visible **Environment Variables** per toggle; shows which workflows reference each key and warns on delete |
 | **Settings** | Failure webhook & error event, alert threshold with one-click **Send test**, retention limits, hot backup download, prune now, runtime status |
 
 ### Shortcuts
@@ -171,9 +175,27 @@ Expired entries are hidden immediately and removed by maintenance pruning.
 | --- | --- |
 | `webhook` | Mounted at `/hooks/<name>`. Reserved prefixes (`/api`, `/ui`, `/auth`, `/login`, `/metrics`) are rejected. Supports optional HMAC `secret` (`x-flowkit-signature` / `x-hub-signature-256`) and `Idempotency-Key` dedupe. |
 | `cron` | 5-field cron schedule with IANA `timezone` and optional `catchUp: true`. |
-| `poll` | Polls a URL on an interval (min 10s), emits new items deduped by `idField`. |
+| `poll` | Polls a URL on an interval (min 10s). `format: "json"` (default) emits items deduped by `idField` (optional dot `path`). `format: "rss"` parses RSS 2.0 `<item>` / Atom `<entry>` (CDATA + XML entities) into `{ id, title, link, published, summary }` and dedupes by `idField` or `id \|\| link \|\| title`. `format: "text"` hashes the response (optional `path` regex extracts a fragment, first match group or whole match) with SHA-256 and emits one `{ url, hash, previousHash, content, changedAt }` event only when the hash changes. First poll always primes without triggering. |
 | `event` | Fired when another workflow calls `$.emit(name, payload)`. |
 | `manual` | Triggered from the UI, CLI, or API. |
+
+### Workflow-level alerts
+
+Declarative workflows accept `muteAlerts?: boolean` and `errorWebhook?: string | null`:
+
+```ts
+export default defineWorkflow({
+  name: "checkin",
+  triggers: [{ type: "cron", schedule: "0 9 * * *" }],
+  muteAlerts: false,
+  errorWebhook: "https://open.feishu.cn/open-apis/bot/v2/hook/…",
+  steps: [/* … */],
+});
+```
+
+- `muteAlerts: true` returns from failure notifications before the streak is counted or any alert is sent.
+- `errorWebhook` overrides the global **Failure webhook URL** for that workflow only (must be an `http(s)` URL; clear it to inherit the global setting).
+- Bundles and TypeScript exports keep `muteAlerts` but intentionally omit `errorWebhook` because alert URLs often embed auth tokens. The MCP `get_workflow` tool reports only `errorWebhookConfigured`.
 
 ### Step Options
 
@@ -309,9 +331,58 @@ flowkit bundle import <in.json> [--on-conflict skip|overwrite|error]
 flowkit secrets [list|set|delete]    Manage secrets
 flowkit backup [out.db]              Create SQLite hot backup
 flowkit restore <in.db>              Restore from backup
+flowkit mcp [--url http://host]      Start the MCP server over stdio (local data dir or remote API)
 ```
 
 Full REST API schema is served at `GET /api/openapi.json`; Prometheus metrics are served at `GET /metrics`; health check is always public at `GET /api/health` and includes detected runtimes. Workflow bundles are also available at `GET /api/workflows/bundle` (`names`, `includeStores=1`) and `POST /api/workflows/bundle/import` (`onConflict`).
+
+Additional v2 endpoints:
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /api/dashboard?days=1\|7\|14\|30` | Dashboard KPIs, daily buckets, unhealthy list, upcoming crons, recent failures |
+| `GET /api/secrets/usage` | Static secret reference map (workflow → steps); never returns values |
+| `POST /api/workflows/{name}/test-webhook` | Dry-run a real webhook Event; returns `{ runId, status, durationMs, response, steps, logs, error }` without alerts |
+| `POST /api/mcp` | MCP JSON-RPC 2.0 endpoint (Bearer auth + rate limiting; notifications return `202` with an empty body) |
+
+## MCP Server
+
+`flowkit mcp` speaks line-delimited JSON-RPC 2.0 over stdio (protocol version `2024-11-05`) and exposes 10 tools: `list_workflows`, `get_workflow`, `upsert_workflow`, `toggle_workflow`, `run_workflow`, `list_runs`, `get_run`, `create_snapshot`, `rollback_workflow`, and `get_dashboard`. Stdout carries protocol frames only; logs go to stderr. Secret values are never exposed.
+
+**Local stdio** (reads/writes `FLOWKIT_DATA_DIR` directly):
+
+```json
+{
+  "mcpServers": {
+    "flowkit": {
+      "command": "bun",
+      "args": ["src/cli.ts", "mcp"],
+      "cwd": "/path/to/flowkit",
+      "env": { "FLOWKIT_DATA_DIR": "/path/to/flowkit/.data" }
+    }
+  }
+}
+```
+
+**Remote via stdio proxy** (uses the HTTP API, with optional `FLOWKIT_TOKEN`):
+
+```json
+{
+  "mcpServers": {
+    "flowkit": {
+      "command": "bun",
+      "args": ["src/cli.ts", "mcp"],
+      "cwd": "/path/to/flowkit",
+      "env": {
+        "FLOWKIT_URL": "https://flowkit.example.com",
+        "FLOWKIT_TOKEN": "your-token"
+      }
+    }
+  }
+}
+```
+
+**Cursor / Claude Desktop / HTTP MCP clients** can point at `https://flowkit.example.com/api/mcp` with an `Authorization: Bearer <FLOWKIT_TOKEN>` header (use the stdio config above for clients that only support stdio servers).
 
 ---
 
@@ -327,7 +398,7 @@ Full REST API schema is served at `GET /api/openapi.json`; Prometheus metrics ar
 | `FLOWKIT_MAX_ACTIVE_RUNS` | `0` | Global cap on concurrent runs (`0` = unlimited) |
 | `FLOWKIT_LOG_FORMAT` | `text` | `text` or `json` |
 | `FLOWKIT_TRUST_PROXY` | unset (auto on Fly.io) | Trust proxy client-IP headers for rate limiting (`1`/`true`/`yes` or `0`/`false`/`no`) |
-| `FLOWKIT_URL` | unset | Default server URL for remote CLI commands |
+| `FLOWKIT_URL` | unset | Default server URL for remote CLI commands and `flowkit mcp` remote mode |
 
 See [`.env.example`](.env.example) for a starter template.
 
@@ -350,7 +421,8 @@ bun run build:ui      # rebuild src/ui/vendor/codemirror.js
 ```text
 src/cli.ts            CLI and dev server entry point
 src/sdk/              defineWorkflow and public TypeScript types
-src/runtime/          runtime, SQLite store/, snapshots, scheduler, queue, code/ runners
+src/runtime/          runtime, SQLite store/, insights, secret-usage, poll-parse, snapshots, scheduler, queue, code/ runners
+src/mcp/              zero-dependency MCP server (stdio + HTTP), local and remote backends
 src/server/           HTTP server, auth & rate limiter, context, routes/
 src/ui/               bilingual dark/light SPA (lib/, views/, CodeMirror 6 bundle)
 workflows/            example workflows

@@ -74,6 +74,8 @@ export interface WorkflowMetaFields {
   maxQueue: number | null;
   syncResponse: boolean | null;
   source: string | null;
+  muteAlerts: boolean;
+  errorWebhook: string | null;
 }
 
 export type WorkflowMetaSource = Partial<WorkflowMetaFields>;
@@ -95,7 +97,27 @@ export function pickWorkflowMeta(source: WorkflowMetaSource): Partial<WorkflowMe
   if (source.maxQueue !== undefined) out.maxQueue = source.maxQueue ?? null;
   if (source.syncResponse !== undefined) out.syncResponse = source.syncResponse ?? null;
   if (source.source !== undefined) out.source = source.source ?? null;
+  if (source.muteAlerts !== undefined) out.muteAlerts = Boolean(source.muteAlerts);
+  if (source.errorWebhook !== undefined) out.errorWebhook = source.errorWebhook ?? null;
   return out;
+}
+
+export interface DailyRunSummary {
+  date: string;
+  succeeded: number;
+  failed: number;
+  exited: number;
+  timedOut: number;
+  cancelled: number;
+}
+
+export interface WorkflowHealthSummary {
+  workflow: string;
+  runs: number;
+  failures: number;
+  successRate: number;
+  lastFailedAt: string | null;
+  lastError: string | null;
 }
 
 export interface WorkflowMeta extends WorkflowMetaFields {

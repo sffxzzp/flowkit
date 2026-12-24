@@ -3,7 +3,10 @@ import { createReadStream, existsSync, readFileSync, unlinkSync } from "node:fs"
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { join, resolve } from "node:path";
 import type { Event } from "../../sdk/types.ts";
+import { createLocalMcpBackend } from "../../mcp/local.ts";
+import { handleMcpMessage, type JsonRpcResponse } from "../../mcp/server.ts";
 import { globalQueueStats, newEventId, queueSnapshot } from "../../runtime/dispatch.ts";
+import { buildDashboard, isDashboardDays } from "../../runtime/insights.ts";
 import { pruneRuntime, retentionFor } from "../../runtime/maintenance.ts";
 import { sendTestWebhook } from "../../runtime/notify.ts";
 import { dataDir } from "../../runtime/paths.ts";
@@ -47,6 +50,58 @@ export function registerSystemRoutes(router: Router<RouteRequest>): void {
       sseConnections: ctx.activeStreams.size,
       runtimes: detectRuntimes(),
     });
+  });
+
+  router.post("/api/mcp", "/api/mcp", async ({ req, res, ctx }) => {
+    let body: unknown;
+    try {
+      const raw = await readBody(req);
+      body = raw.trim() ? (JSON.parse(raw) as unknown) : null;
+    } catch {
+      // JSON.parse failures and oversized/invalid bodies share the same shape.
+      sendJson(res, 400, { error: "invalid JSON body" });
+      return;
+    }
+    const backend = createLocalMcpBackend(ctx.runtime, {
+      reload: ctx.reload,
+      emit: ctx.emitter,
+      actor: ctx.actor,
+    });
+    const emptyAccepted = (): void => {
+      res.writeHead(202, { "cache-control": "no-store" });
+      res.end();
+    };
+    if (Array.isArray(body)) {
+      if (body.length === 0) {
+        sendJson(res, 200, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } });
+        return;
+      }
+      const responses: JsonRpcResponse[] = [];
+      for (const item of body) {
+        const response = await handleMcpMessage(backend, item);
+        if (response) responses.push(response);
+      }
+      if (responses.length === 0) emptyAccepted();
+      else sendJson(res, 200, responses);
+      return;
+    }
+    const response = await handleMcpMessage(backend, body);
+    if (!response) emptyAccepted();
+    else sendJson(res, 200, response);
+  });
+
+  router.get("/api/dashboard", "/api/dashboard", ({ res, url, ctx }) => {
+    const raw = url.searchParams.get("days");
+    let days = 7;
+    if (raw !== null && raw !== "") {
+      const parsed = Number(raw);
+      if (!Number.isInteger(parsed) || !isDashboardDays(parsed)) {
+        sendJson(res, 400, { error: "days must be 1, 7, 14 or 30" });
+        return;
+      }
+      days = parsed;
+    }
+    sendJson(res, 200, buildDashboard(ctx.runtime, days));
   });
 
   router.get("/api/session", "/api/session", ({ res, ctx }) => {

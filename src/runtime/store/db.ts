@@ -48,6 +48,11 @@ CREATE TABLE IF NOT EXISTS step_meta (
   PRIMARY KEY (run_id, step)
 );
 
+CREATE TABLE IF NOT EXISTS run_custom_exports (
+  run_id TEXT PRIMARY KEY REFERENCES runs(id) ON DELETE CASCADE,
+  data TEXT NOT NULL
+);
+
 CREATE TABLE IF NOT EXISTS workflows (
   workflow TEXT PRIMARY KEY,
   display_name TEXT,
@@ -62,6 +67,8 @@ CREATE TABLE IF NOT EXISTS workflows (
   enabled INTEGER NOT NULL DEFAULT 1,
   deployed_version INTEGER,
   source TEXT,
+  mute_alerts INTEGER NOT NULL DEFAULT 0,
+  error_webhook TEXT,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
 );
@@ -251,6 +258,12 @@ export class StoreDb {
     if (!workflowCols.has("retries")) {
       this.db.exec("ALTER TABLE workflows ADD COLUMN retries INTEGER");
     }
+    if (!workflowCols.has("mute_alerts")) {
+      this.db.exec("ALTER TABLE workflows ADD COLUMN mute_alerts INTEGER NOT NULL DEFAULT 0");
+    }
+    if (!workflowCols.has("error_webhook")) {
+      this.db.exec("ALTER TABLE workflows ADD COLUMN error_webhook TEXT");
+    }
     const secretColsPre = this.columns("secrets");
     if (!secretColsPre.has("is_secret")) {
       this.db.exec("ALTER TABLE secrets ADD COLUMN is_secret INTEGER NOT NULL DEFAULT 1");
@@ -326,7 +339,7 @@ export class StoreDb {
       `);
     }
 
-    this.db.exec("PRAGMA user_version = 5;");
+    this.db.exec("PRAGMA user_version = 7;");
   }
 
   transaction<T>(fn: () => T): T {

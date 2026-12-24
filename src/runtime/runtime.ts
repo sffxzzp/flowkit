@@ -425,6 +425,11 @@ export async function loadRuntimeWorkflows(runtime: Runtime): Promise<Workflow[]
             concurrency: workflow.concurrency ?? null,
             maxQueue: workflow.maxQueue ?? null,
             syncResponse: workflow.syncResponse ?? null,
+            muteAlerts: workflow.muteAlerts === true,
+            errorWebhook:
+              typeof workflow.errorWebhook === "string" && workflow.errorWebhook.trim()
+                ? workflow.errorWebhook.trim()
+                : null,
             source: workflow.source ?? null,
           }),
           enabled: workflow.enabled !== false,

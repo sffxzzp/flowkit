@@ -1,7 +1,5 @@
-import { existsSync, readFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
-import { basename, join } from "node:path";
-import type { Event, Trigger, Workflow, WorkflowStepKind } from "../sdk/types.ts";
+import type { Event, PollFormat, Trigger, Workflow, WorkflowStepKind } from "../sdk/types.ts";
 import { normalizeLanguage } from "../runtime/code/index.ts";
 import { dispatch, queueSnapshot, type DispatchResult } from "../runtime/dispatch.ts";
 import { createEmitter } from "../runtime/emit.ts";
@@ -10,9 +8,12 @@ import type { Runtime } from "../runtime/runtime.ts";
 import { cronNextRuns } from "../runtime/scheduler.ts";
 import { applyMeta, applySteps, readSteps } from "../runtime/steps.ts";
 import type { Store } from "../runtime/store.ts";
+import { workflowStepViews, type StepView } from "../runtime/step-views.ts";
 import { hasUnsavedSnapshotChanges } from "../runtime/versions.ts";
 import { validateWebhookPath, webhookBase } from "../runtime/webhooks.ts";
 import { errorMessage, sendJson } from "./router.ts";
+
+export type { StepView } from "../runtime/step-views.ts";
 
 export interface WebhookRoute {
   workflow: Workflow;
@@ -20,22 +21,6 @@ export interface WebhookRoute {
   method?: string;
   /** Bare path the runtime answers on, e.g. /hooks/my-hook. */
   path: string;
-}
-
-export interface StepView {
-  name: string;
-  kind: WorkflowStepKind;
-  language: string;
-  code: string;
-  delayMs: number | null;
-  packages: string[] | null;
-  env: Record<string, string> | null;
-  retries: number | null;
-  timeoutMs: number | null;
-  condition: string | null;
-  continueOnError: boolean;
-  editable: boolean;
-  file?: string | null;
 }
 
 export interface WorkflowView {
@@ -52,6 +37,9 @@ export interface WorkflowView {
   timeoutMs: number;
   retries: number;
   syncResponse: boolean;
+  muteAlerts: boolean;
+  errorWebhook: string | null;
+  health7d: { runs: number; failures: number };
   queue: ReturnType<typeof queueSnapshot>;
   lastRun: ReturnType<Store["listRuns"]>[number] | null;
   editable: boolean;
@@ -105,75 +93,7 @@ export function createServerContext(options: {
   const findWorkflow = (name: string): Workflow | undefined =>
     options.runtime.workflows.find((candidate) => candidate.name === name);
 
-  const stepViewsFor = (workflow: Workflow): StepView[] => {
-    if (workflow.declarative) {
-      return (workflow.steps ?? []).map((step) => ({
-        name: step.name,
-        kind: step.kind ?? "code",
-        language:
-          step.kind === "delay" || step.kind === "http" || step.kind === "filter"
-            ? ""
-            : step.language ?? "node",
-        code: step.code ?? "",
-        delayMs: step.kind === "delay" ? step.delayMs ?? 0 : null,
-        packages: step.packages ?? null,
-        env: step.env ?? null,
-        retries: step.retries ?? null,
-        timeoutMs: step.timeoutMs ?? null,
-        condition: step.condition ?? null,
-        continueOnError: Boolean(step.continueOnError),
-        editable: true,
-        file: step.file ?? null,
-      }));
-    }
-    const last = options.runtime.store.listRuns(workflow.name, 1)[0];
-    const detail = last ? options.runtime.store.getRun(last.id) : undefined;
-    const fromRun = (detail?.steps ?? []).map<StepView>((step) => ({
-      name: step.step,
-      kind: "code",
-      language: step.language ?? "node",
-      code: step.source ?? "",
-      delayMs: null,
-      packages: null,
-      env: null,
-      retries: null,
-      timeoutMs: null,
-      condition: null,
-      continueOnError: false,
-      editable: false,
-      file: null,
-    }));
-    if (fromRun.some((step) => step.code.trim().length > 0)) return fromRun;
-
-    // Before the first run (or when a run captured no source), show the
-    // workflow module itself as a read-only preview.
-    if (!workflow.source) return fromRun;
-    try {
-      const file = join(workflowsDir(), basename(workflow.source));
-      if (!existsSync(file)) return fromRun;
-      const code = readFileSync(file, "utf8");
-      if (!code) return fromRun;
-      return [
-        {
-          name: workflow.name,
-          kind: "code",
-          language: workflow.source.endsWith(".py") ? "python" : "node",
-          code,
-          delayMs: null,
-          packages: null,
-          env: null,
-          retries: null,
-          timeoutMs: null,
-          condition: null,
-          continueOnError: false,
-          editable: false,
-          file: workflow.source,
-        },
-      ];
-    } catch {
-      return fromRun;
-    }
-  };
+  const stepViewsFor = (workflow: Workflow): StepView[] => workflowStepViews(options.runtime, workflow);
 
   const webhookUrls = (workflow: Workflow): WorkflowView["webhooks"] => {
     const result: WorkflowView["webhooks"] = [];
@@ -209,6 +129,12 @@ export function createServerContext(options: {
       timeoutMs: workflow.timeoutMs ?? 60_000,
       retries: workflow.retries ?? 0,
       syncResponse: Boolean(workflow.syncResponse),
+      muteAlerts: workflow.muteAlerts === true,
+      errorWebhook: workflow.errorWebhook ?? null,
+      health7d: (() => {
+        const health = store.workflowHealth(workflow.name, 7);
+        return { runs: health.runs, failures: health.failures };
+      })(),
       queue: queueSnapshot(workflow),
       lastRun: store.listRuns(workflow.name, 1)[0] ?? null,
       editable: declarative,
@@ -280,6 +206,8 @@ export function createServerContext(options: {
         workflow.concurrency = meta.concurrency ?? undefined;
         workflow.maxQueue = meta.maxQueue ?? undefined;
         workflow.syncResponse = meta.syncResponse ?? undefined;
+        workflow.muteAlerts = meta.muteAlerts === true;
+        workflow.errorWebhook = meta.errorWebhook ?? undefined;
         workflow.enabled = meta.enabled;
       }
       applySteps(workflow, readSteps(options.runtime.store, workflow.name));
@@ -382,6 +310,13 @@ export function validateTriggers(input: unknown): Trigger[] {
         if (!Number.isFinite(interval) || interval < 10) {
           throw new Error("poll interval must be at least 10 seconds");
         }
+        let format: PollFormat | undefined;
+        if (value.format !== undefined && value.format !== null && value.format !== "") {
+          if (value.format !== "json" && value.format !== "rss" && value.format !== "text") {
+            throw new Error("poll format must be json, rss or text");
+          }
+          format = value.format;
+        }
         trigger = {
           type: "poll",
           url: value.url,
@@ -395,6 +330,7 @@ export function validateTriggers(input: unknown): Trigger[] {
               : undefined,
           body: value.body,
           name: typeof value.name === "string" ? value.name : undefined,
+          format,
         };
         break;
       }
@@ -462,6 +398,16 @@ export function optionalNumber(value: unknown, field: string): number | null | u
   const number = Number(value);
   if (!Number.isFinite(number) || number < 0) throw new Error(`${field} must be a positive number`);
   return number;
+}
+
+export function optionalErrorWebhook(value: unknown): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== "string") throw new Error("errorWebhook must be a string or null");
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (!/^https?:\/\//i.test(trimmed)) throw new Error("errorWebhook must be an http(s) URL");
+  return trimmed;
 }
 
 export function stepInput(body: Record<string, unknown>): {

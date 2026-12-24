@@ -27,6 +27,8 @@ interface WorkflowRow {
   enabled: number;
   deployed_version: number | null;
   source: string | null;
+  mute_alerts: number | null;
+  error_webhook: string | null;
   created_at: string;
   updated_at: string;
 }
@@ -48,6 +50,8 @@ function metaFromRow(row: WorkflowRow): WorkflowMeta {
     enabled: row.enabled === null || row.enabled === undefined ? true : Boolean(row.enabled),
     activeVersion: row.deployed_version,
     source: row.source,
+    muteAlerts: Boolean(row.mute_alerts),
+    errorWebhook: row.error_webhook ?? null,
     updatedAt: row.updated_at,
   };
 }
@@ -116,6 +120,8 @@ export class WorkflowRepo {
     enabled?: boolean;
     activeVersion?: number | null;
     source?: string | null;
+    muteAlerts?: boolean;
+    errorWebhook?: string | null;
   }): void {
     const current = this.getWorkflowMeta(input.workflow);
     const now = nowIso();
@@ -125,12 +131,16 @@ export class WorkflowRepo {
     const enabled = input.enabled === undefined ? current?.enabled ?? true : input.enabled;
     const activeVersion =
       input.activeVersion === undefined ? current?.activeVersion ?? null : input.activeVersion;
+    const muteAlerts =
+      input.muteAlerts === undefined ? current?.muteAlerts ?? false : Boolean(input.muteAlerts);
+    const errorWebhook =
+      input.errorWebhook === undefined ? current?.errorWebhook ?? null : input.errorWebhook;
 
     this.db
       .query(
         `INSERT INTO workflows
-         (workflow, display_name, category, description, triggers, timeout_ms, retries, concurrency, max_queue, sync_response, enabled, deployed_version, source, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         (workflow, display_name, category, description, triggers, timeout_ms, retries, concurrency, max_queue, sync_response, enabled, deployed_version, source, mute_alerts, error_webhook, created_at, updated_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(workflow) DO UPDATE SET
            display_name = excluded.display_name,
            category = excluded.category,
@@ -144,6 +154,8 @@ export class WorkflowRepo {
            enabled = excluded.enabled,
            deployed_version = excluded.deployed_version,
            source = excluded.source,
+           mute_alerts = excluded.mute_alerts,
+           error_webhook = excluded.error_webhook,
            updated_at = excluded.updated_at`
       )
       .run(
@@ -160,6 +172,8 @@ export class WorkflowRepo {
         enabled ? 1 : 0,
         activeVersion,
         input.source === undefined ? current?.source ?? null : input.source,
+        muteAlerts ? 1 : 0,
+        errorWebhook,
         now,
         now
       );
@@ -670,6 +684,8 @@ export class WorkflowRepo {
           concurrency: meta.concurrency ?? null,
           maxQueue: meta.maxQueue ?? null,
           syncResponse: meta.syncResponse ?? null,
+          muteAlerts: meta.muteAlerts ?? false,
+          errorWebhook: meta.errorWebhook ?? null,
           source: meta.source ?? null,
         }),
         enabled,
@@ -720,6 +736,8 @@ export class WorkflowRepo {
       concurrency: raw?.concurrency ?? null,
       maxQueue: raw?.maxQueue ?? null,
       syncResponse: raw?.syncResponse ?? null,
+      muteAlerts: raw?.muteAlerts ?? false,
+      errorWebhook: raw?.errorWebhook ?? null,
       enabled: raw?.enabled ?? true,
       activeVersion: raw?.activeVersion ?? null,
       source: raw?.source ?? null,

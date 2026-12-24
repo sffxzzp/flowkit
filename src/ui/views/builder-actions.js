@@ -13,7 +13,7 @@ function openWorkflowSettingsDialog() {
   const ui = builder.ui;
   const wf = ui.workflow;
   let renamedTo = "";
-  void openDialog(
+  const dialogPromise = openDialog(
     t("builder.workflowSettingsTitle"),
     `<div class="fkb-dialog-form">
       <div class="field"><label for="fkb-ws-name">${h(t("builder.settingsWorkflowId"))}</label>
@@ -46,6 +46,19 @@ function openWorkflowSettingsDialog() {
       <label class="fkb-check-row"><input id="fkb-ws-sync" type="checkbox" ${
         wf.syncResponse ? "checked" : ""
       } /> <span>${h(t("builder.settingsSync"))}</span></label>
+      <div class="fkb-dialog-section-title">${h(t("builder.settingsAlerts"))}</div>
+      <label class="fkb-check-row"><input id="fkb-ws-mute" data-testid="workflow-mute-alerts" type="checkbox" ${
+        wf.muteAlerts ? "checked" : ""
+      } /> <span>${h(t("builder.settingsMuteAlerts"))}</span></label>
+      <div class="fkb-dialog-hint">${h(t("builder.settingsMuteHint"))}</div>
+      <div class="field"><label for="fkb-ws-error-webhook">${h(t("builder.settingsErrorWebhook"))}</label>
+        <div class="fkb-webhook-row">
+          <input id="fkb-ws-error-webhook" class="fkb-input" data-testid="workflow-error-webhook" type="url" value="${h(
+            wf.errorWebhook || ""
+          )}" placeholder="${h(t("builder.settingsErrorWebhookPlaceholder"))}" autocomplete="off" spellcheck="false" />
+          <button type="button" class="btn" id="fkb-ws-test-webhook" data-testid="workflow-test-webhook">${h(t("builder.testErrorWebhook"))}</button>
+        </div>
+        <div class="fkb-dialog-hint">${h(t("builder.settingsErrorWebhookHint"))}</div></div>
     </div>`,
     [
       { label: t("common.cancel"), value: "cancel" },
@@ -72,6 +85,8 @@ function openWorkflowSettingsDialog() {
             concurrency: Number($("#fkb-ws-concurrency")?.value ?? 1),
             maxQueue: Number($("#fkb-ws-maxqueue")?.value ?? 100),
             syncResponse: Boolean($("#fkb-ws-sync")?.checked),
+            muteAlerts: Boolean($("#fkb-ws-mute")?.checked),
+            errorWebhook: ($("#fkb-ws-error-webhook")?.value ?? "").trim() || null,
           });
           if (!isCurrentUi(ui, wf.name)) return false;
           if (shouldRename) {
@@ -97,7 +112,40 @@ function openWorkflowSettingsDialog() {
       },
     ],
     { testid: "workflow-settings-dialog" }
-  ).then(async (result) => {
+  );
+  document.getElementById("fkb-ws-test-webhook")?.addEventListener("click", async () => {
+    const button = document.getElementById("fkb-ws-test-webhook");
+    const url = ($("#fkb-ws-error-webhook")?.value ?? "").trim();
+    const original = button?.textContent || t("builder.testErrorWebhook");
+    if (button) {
+      button.disabled = true;
+      button.textContent = t("settings.testWebhookSending");
+    }
+    try {
+      const result = await api("/api/settings/test-webhook", "POST", { url });
+      if (result?.ok) {
+        toast(t("builder.testWebhookSent"), "ok");
+      } else if (result?.error === "webhook URL is empty") {
+        toast(t("builder.testWebhookNeedUrl"), "err");
+      } else {
+        toast(
+          t("settings.testWebhookFail", {
+            status: result?.status ?? 0,
+            error: result?.error || "",
+          }),
+          "err"
+        );
+      }
+    } catch (err) {
+      toast(t("settings.testWebhookFail", { status: 0, error: err?.message || String(err) }), "err");
+    } finally {
+      if (button) {
+        button.disabled = false;
+        button.textContent = original;
+      }
+    }
+  });
+  void dialogPromise.then(async (result) => {
     if (result !== "save") return;
     if (renamedTo) {
       toast(t("builder.renamedWorkflow"), "ok");
@@ -214,7 +262,7 @@ async function deleteWorkflow() {
     disposeBuilder();
     state.workflow = null;
     state.selectedStep = null;
-    location.hash = "#/";
+    location.hash = "#/workflows";
   } catch (err) {
     if (!isCurrentUi(ui, wf.name)) return;
     toast(err?.message || String(err), "err");

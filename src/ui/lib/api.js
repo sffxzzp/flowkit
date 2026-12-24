@@ -9,7 +9,9 @@ export const state = {
   dirty: false,
   wfQuery: "",
   wfFilter: "all",
+  wfOnlyFailed: false,
   wfCategory: "",
+  dashboard: { days: 7 },
   wfView: (() => {
     try {
       return localStorage.getItem("flowkit.wfView") === "list" ? "list" : "grid";

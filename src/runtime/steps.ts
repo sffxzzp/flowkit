@@ -112,6 +112,8 @@ export function applyMeta(workflow: Workflow, meta: WorkflowMeta | undefined): v
   if (meta.concurrency !== null) workflow.concurrency = meta.concurrency;
   if (meta.maxQueue !== null) workflow.maxQueue = meta.maxQueue;
   if (meta.syncResponse !== null) workflow.syncResponse = meta.syncResponse;
+  if (meta.muteAlerts !== undefined) workflow.muteAlerts = meta.muteAlerts;
+  if (meta.errorWebhook) workflow.errorWebhook = meta.errorWebhook;
 }
 
 /** Build a declarative Workflow completely from SQLite rows (no disk file needed). */
@@ -129,6 +131,8 @@ export function workflowFromStore(store: Store, meta: WorkflowMeta): Workflow {
     concurrency: meta.concurrency ?? undefined,
     maxQueue: meta.maxQueue ?? undefined,
     syncResponse: meta.syncResponse ?? undefined,
+    muteAlerts: meta.muteAlerts === true,
+    errorWebhook: meta.errorWebhook ?? undefined,
     source: meta.source ?? undefined,
     declarative: true,
     steps,
@@ -218,6 +222,8 @@ export function metaSnapshot(
     concurrency: workflow.concurrency ?? null,
     maxQueue: workflow.maxQueue ?? null,
     syncResponse: workflow.syncResponse ?? null,
+    muteAlerts: workflow.muteAlerts === true,
+    errorWebhook: workflow.errorWebhook ?? null,
     enabled: workflow.enabled !== false,
     source: workflow.source ?? null,
   };
@@ -242,6 +248,7 @@ export function workflowSourceFor(
     concurrency: workflow.concurrency ?? null,
     maxQueue: workflow.maxQueue ?? null,
     syncResponse: workflow.syncResponse ?? null,
+    muteAlerts: workflow.muteAlerts === true,
     steps,
   });
 }
@@ -256,6 +263,7 @@ function workflowSource(input: {
   concurrency?: number | null;
   maxQueue?: number | null;
   syncResponse?: boolean | null;
+  muteAlerts?: boolean;
   steps: WorkflowStepDef[];
 }): string {
   const config: Record<string, unknown> = {
@@ -311,6 +319,7 @@ function workflowSource(input: {
   if (input.syncResponse !== null && input.syncResponse !== undefined) {
     config.syncResponse = input.syncResponse;
   }
+  if (input.muteAlerts) config.muteAlerts = true;
 
   return `import { defineWorkflow } from ${JSON.stringify(sdkImportPath())};\n\nexport default defineWorkflow(${JSON.stringify(
     config,

@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import type { Socket } from "node:net";
 import { resolve, sep } from "node:path";
 import type { Runtime } from "../runtime/runtime.ts";
 import { isReservedPath } from "../runtime/webhooks.ts";
@@ -124,6 +125,11 @@ export function startApp(options: AppOptions): {
         sendJson(res, 500, { error: err instanceof Error ? err.message : "internal error" });
       }
     });
+  });
+  const sockets = new Set<Socket>();
+  server.on("connection", (socket: Socket) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
   });
 
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
@@ -345,6 +351,15 @@ export function startApp(options: AppOptions): {
     webhooks: ctx.webhookRoutes,
     close: () =>
       new Promise<void>((resolveClose, reject) => {
+        let settled = false;
+        let fallbackTimer: ReturnType<typeof setTimeout> | undefined;
+        const finish = (err?: Error): void => {
+          if (settled) return;
+          settled = true;
+          if (fallbackTimer) clearTimeout(fallbackTimer);
+          if (err) reject(err);
+          else resolveClose();
+        };
         for (const stream of ctx.activeStreams) {
           try {
             stream.end();
@@ -353,8 +368,26 @@ export function startApp(options: AppOptions): {
           }
         }
         ctx.activeStreams.clear();
-        server.close((err) => (err ? reject(err) : resolveClose()));
-        (server as { closeIdleConnections?: () => void }).closeIdleConnections?.();
+        server.close((err) => finish(err ?? undefined));
+        const httpServer = server as {
+          closeIdleConnections?: () => void;
+          closeAllConnections?: () => void;
+        };
+        httpServer.closeIdleConnections?.();
+        // Streams are ended above, so destroy remaining sockets to release keep-alive connections.
+        httpServer.closeAllConnections?.();
+        for (const socket of sockets) {
+          try {
+            socket.destroy();
+          } catch {
+            // ignore
+          }
+        }
+        sockets.clear();
+        // Every socket is destroyed, so no request can still run. Some runtimes
+        // occasionally skip the close callback after forced socket teardown.
+        fallbackTimer = setTimeout(() => finish(), 100);
+        fallbackTimer.unref?.();
       }),
   };
 }

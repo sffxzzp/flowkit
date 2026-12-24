@@ -30,7 +30,7 @@ export async function renderEvents() {
 
   const actions = topbarTitle(
     t("events.title"),
-    `<a href="#/">${h(t("nav.workspace"))}</a><span class="sep">/</span><span>${h(t("events.title"))}</span>`
+    `<a href="#/workflows">${h(t("nav.workspace"))}</a><span class="sep">/</span><span>${h(t("events.title"))}</span>`
   );
   actions.innerHTML = `<button type="button" class="btn" id="events-refresh" data-testid="events-refresh">${h(t("events.refresh"))}</button>`;
 

@@ -125,7 +125,7 @@ export async function renderRuns(queryParams) {
 
   const actions = topbarTitle(
     t("runs.title"),
-    `<a href="#/">${h(t("runs.crumb"))}</a><span class="sep">/</span><span>${h(t("runs.title"))}</span>`
+    `<a href="#/workflows">${h(t("runs.crumb"))}</a><span class="sep">/</span><span>${h(t("runs.title"))}</span>`
   );
   actions.innerHTML = `<button type="button" class="btn" id="runs-refresh" data-testid="runs-refresh">${h(t("runs.refresh"))}</button>`;
 

@@ -3,6 +3,12 @@ import { Cron } from "croner";
 import type { Event, PollTrigger, Workflow } from "../sdk/types.ts";
 import { dispatch, newEventId } from "./dispatch.ts";
 import { logStructured } from "./log.ts";
+import {
+  extractTextContent,
+  hashText,
+  parsePollResponse,
+  type ParsedPollItem,
+} from "./poll-parse.ts";
 import type { Store } from "./store.ts";
 
 export interface SchedulerOptions {
@@ -223,9 +229,16 @@ export function startScheduler(options: SchedulerOptions): SchedulerHandle {
         log(`[poll] ${workflow.name}: invalid url ${url}`);
         return;
       }
+      const format = trigger.format ?? "json";
+      const accept =
+        format === "rss"
+          ? "application/rss+xml, application/atom+xml, application/xml, text/xml;q=0.9, */*;q=0.8"
+          : format === "text"
+            ? "text/plain, text/html;q=0.9, */*;q=0.8"
+            : "application/json";
       const response = await fetch(url, {
         method: trigger.method ?? "GET",
-        headers: { accept: "application/json", ...(trigger.headers ?? {}) },
+        headers: { accept, ...(trigger.headers ?? {}) },
         body: trigger.body === undefined ? undefined : JSON.stringify(trigger.body),
         signal: AbortSignal.timeout(30_000),
       });
@@ -233,17 +246,70 @@ export function startScheduler(options: SchedulerOptions): SchedulerHandle {
         log(`[poll] ${workflow.name}: ${url} returned ${response.status}`);
         return;
       }
-      const body = (await response.json()) as unknown;
-      const list = trigger.path ? getPath(body, trigger.path) : body;
-      const items = Array.isArray(list) ? list : list === undefined || list === null ? [] : [list];
-
+      const text = await response.text();
       const state =
         (options.store.getKV(POLL_STATE_NAMESPACE, key) as
-          | { primed?: boolean; seen?: string[] }
+          | { primed?: boolean; seen?: string[]; hash?: string }
           | undefined) ?? {};
+
+      if (format === "text") {
+        let content: string;
+        try {
+          content = extractTextContent(text, trigger.path);
+        } catch (err) {
+          log(
+            `[poll] ${workflow.name}: invalid extract regex: ${
+              err instanceof Error ? err.message : String(err)
+            }`
+          );
+          return;
+        }
+        const hash = hashText(content);
+        if (!state.primed) {
+          options.store.setKV(POLL_STATE_NAMESPACE, key, { primed: true, hash });
+          log(`[poll] ${workflow.name}: primed text snapshot`);
+          return;
+        }
+        if (state.hash === hash) return;
+        const previousHash = state.hash ?? null;
+        options.store.setKV(POLL_STATE_NAMESPACE, key, { primed: true, hash });
+        const changedAt = new Date().toISOString();
+        const event: Event = {
+          id: newEventId(),
+          type: "poll",
+          at: changedAt,
+          payload: { url, hash, previousHash, content, changedAt },
+          headers: {},
+          query: {},
+          name: trigger.name,
+        };
+        const run = dispatch(options.store, workflow, event, { emit: options.emit });
+        if (!run) {
+          dropped(workflow, "poll");
+          return;
+        }
+        logStructured(`text changed → ${run.runId}`, {
+          workflow: workflow.name,
+          runId: run.runId,
+          event: "poll",
+        });
+        return;
+      }
+
+      let items: ParsedPollItem[];
+      try {
+        items = parsePollResponse(format, text, trigger);
+      } catch (err) {
+        log(
+          `[poll] ${workflow.name}: invalid ${format} response: ${
+            err instanceof Error ? err.message : String(err)
+          }`
+        );
+        return;
+      }
+      const ids = items.map((item) => item.id);
       const seen = new Set<string>(state.seen ?? []);
-      const ids = items.map((item) => itemId(item, trigger.idField));
-      const fresh = items.filter((_item, index) => !seen.has(ids[index]));
+      const fresh = items.filter((item) => !seen.has(item.id));
 
       if (!state.primed) {
         options.store.setKV(POLL_STATE_NAMESPACE, key, {
@@ -269,7 +335,7 @@ export function startScheduler(options: SchedulerOptions): SchedulerHandle {
           id: newEventId(),
           type: "poll",
           at: new Date().toISOString(),
-          payload: item,
+          payload: item.value,
           headers: {},
           query: {},
           name: trigger.name,
@@ -342,38 +408,12 @@ export function startScheduler(options: SchedulerOptions): SchedulerHandle {
 }
 
 function pollKey(workflow: Workflow, trigger: PollTrigger): string {
+  const format = trigger.format && trigger.format !== "json" ? `|${trigger.format}` : "";
   const hash = createHash("sha1")
-    .update(`${workflow.name}|${trigger.url}|${trigger.method ?? "GET"}|${trigger.path ?? ""}`)
+    .update(
+      `${workflow.name}|${trigger.url}|${trigger.method ?? "GET"}|${trigger.path ?? ""}${format}`
+    )
     .digest("hex")
     .slice(0, 16);
   return `poll:${workflow.name}:${hash}`;
-}
-
-function itemId(item: unknown, field?: string): string {
-  const value = field ? getPath(item, field) : undefined;
-  if (value !== undefined && value !== null) return String(value);
-  return createHash("sha1").update(stableJson(item)).digest("hex");
-}
-
-function stableJson(value: unknown): string {
-  try {
-    return JSON.stringify(value) ?? "null";
-  } catch {
-    return String(value);
-  }
-}
-
-function getPath(value: unknown, path: string): unknown {
-  let current = value;
-  for (const part of path.split(".").filter(Boolean)) {
-    if (Array.isArray(current)) {
-      const index = Number(part);
-      if (!Number.isInteger(index)) return undefined;
-      current = current[index];
-      continue;
-    }
-    if (current === null || typeof current !== "object") return undefined;
-    current = (current as Record<string, unknown>)[part];
-  }
-  return current;
 }

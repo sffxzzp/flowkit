@@ -16,6 +16,9 @@ import {
   newEventId,
   setGlobalRunLimit,
 } from "./runtime/dispatch.ts";
+import { createLocalMcpBackend } from "./mcp/local.ts";
+import { createRemoteMcpBackend } from "./mcp/remote.ts";
+import { serveMcpStdio } from "./mcp/server.ts";
 import { exportBundle } from "./runtime/bundle.ts";
 import { createEmitter } from "./runtime/emit.ts";
 import { startMaintenance } from "./runtime/maintenance.ts";
@@ -978,6 +981,35 @@ async function commandDev(args: string[]): Promise<void> {
   process.on("SIGTERM", shutdown);
 }
 
+async function commandMcp(args: string[]): Promise<void> {
+  // stdout carries JSON-RPC frames only; redirect incidental logs to stderr.
+  const toStderr = (...items: unknown[]): void => {
+    console.error(...items);
+  };
+  console.log = toStderr;
+  console.info = toStderr;
+  console.debug = toStderr;
+  const remote = flagValue(args, "--url") ?? process.env.FLOWKIT_URL?.trim();
+  if (remote) {
+    const token = process.env.FLOWKIT_TOKEN?.trim() || undefined;
+    await serveMcpStdio(createRemoteMcpBackend(remote, token));
+    return;
+  }
+  const runtime = await openLoadedRuntime();
+  const backend = createLocalMcpBackend(runtime, {
+    reload: async () => {
+      await loadRuntimeWorkflows(runtime);
+    },
+    emit: createEmitter(runtime, () => undefined),
+    actor: actorName(),
+  });
+  try {
+    await serveMcpStdio(backend);
+  } finally {
+    runtime.store.close();
+  }
+}
+
 function usage(): void {
   console.log(`flowkit — self-hosted automation runtime
 
@@ -1001,6 +1033,7 @@ usage:
   flowkit secrets [list|set KEY VALUE|delete KEY]
   flowkit backup [out.db]
   flowkit restore <in.db>
+  flowkit mcp [--url http://host:3000]   MCP server over stdio (local data dir, or remote via --url/FLOWKIT_URL)
 
 env:
   PORT                     UI/API port (default 3000)
@@ -1011,7 +1044,7 @@ env:
   FLOWKIT_ACTOR            name recorded on snapshots (default local)
   FLOWKIT_MAX_ACTIVE_RUNS  global admission cap across workflows (0 = unlimited)
   FLOWKIT_LOG_FORMAT       text or json (default text)
-  FLOWKIT_URL              default server URL for run, snapshot, rollback, enable, disable
+  FLOWKIT_URL              default server URL for run, snapshot, rollback, enable, disable, mcp
 `);
 }
 
@@ -1081,6 +1114,9 @@ async function main(): Promise<void> {
         return;
       case "restore":
         await commandRestore(rest);
+        return;
+      case "mcp":
+        await commandMcp(rest);
         return;
       case undefined:
       case "help":

@@ -113,6 +113,7 @@ export type {
   HttpResponse,
   KVStore,
   ManualTrigger,
+  PollFormat,
   PollTrigger,
   StepApi,
   StepContext,

@@ -1,4 +1,4 @@
-import { api } from "../lib/api.js";
+import { api, state } from "../lib/api.js";
 import {
   confirmDialog,
   copyText,
@@ -11,11 +11,39 @@ import {
   view,
 } from "../lib/dom.js";
 
+function usageTagsHtml(key, usageMap) {
+  const refs = Array.isArray(usageMap?.[key]) ? usageMap[key] : [];
+  if (!refs.length) {
+    return `<span class="secret-usage-none" data-testid="secret-usage-none">${h(t("secrets.usageUnused"))}</span>`;
+  }
+  const shown = refs.slice(0, 3);
+  const rest = refs.length - shown.length;
+  return `<span class="secret-usage-tags">${shown
+    .map((ref) => {
+      const label = ref.displayName || state.workflows?.find?.((wf) => wf.name === ref.workflow)?.displayName || ref.workflow;
+      const stepTitle = `${t("secrets.usageTitle")}: ${(ref.steps || [])
+        .map((step) => (step === "trigger" ? t("secrets.usageTrigger") : step))
+        .join(", ")}`;
+      return `<a class="badge blue secret-usage-link" data-testid="secret-usage-link" data-workflow="${h(ref.workflow)}" href="#/workflows/${encodeURIComponent(ref.workflow)}" title="${h(stepTitle)}">${h(label)}</a>`;
+    })
+    .join("")}${rest > 0 ? `<span class="secret-usage-more">${h(t("secrets.usageMore", { count: rest }))}</span>` : ""}</span>`;
+}
+
 export async function renderSecrets() {
-  const secrets = await api("/api/secrets");
+  const [secrets, usageMap] = await Promise.all([
+    api("/api/secrets"),
+    api("/api/secrets/usage").catch(() => ({})),
+  ]);
+  if (!state.workflows?.length) {
+    try {
+      state.workflows = await api("/api/workflows");
+    } catch {
+      /* tags fall back to workflow ids */
+    }
+  }
   const actions = topbarTitle(
     t("secrets.title"),
-    `<a href="#/">${h(t("nav.workspace"))}</a><span class="sep">/</span><span>${h(t("secrets.title"))}</span>`
+    `<a href="#/workflows">${h(t("nav.workspace"))}</a><span class="sep">/</span><span>${h(t("secrets.title"))}</span>`
   );
   actions.innerHTML = `<button type="button" class="btn primary" id="secret-add" data-testid="add-secret">+ ${h(t("secrets.add"))}</button>`;
 
@@ -29,6 +57,7 @@ export async function renderSecrets() {
               <th>${h(t("secrets.colName"))}</th>
               <th>${h(t("secrets.colType"))}</th>
               <th>${h(t("secrets.colValue"))}</th>
+              <th>${h(t("secrets.colUsage"))}</th>
               <th>${h(t("secrets.updated"))}</th>
               <th></th>
             </tr></thead>
@@ -44,7 +73,8 @@ export async function renderSecrets() {
                 isSecret
                   ? `<span class="muted-sm mono">•••••• ${h(t("secrets.hiddenValue"))}</span>`
                   : `<span class="mono cell-main" data-testid="secret-plain-value">${h(secret.value ?? "")}</span> <button type="button" class="btn xs" data-secret-copy="${h(secret.name)}" title="${h(t("common.copy"))}">⧉</button>`
-              }</td>
+              }              </td>
+              <td data-label="${h(t("secrets.colUsage"))}">${usageTagsHtml(secret.name, usageMap)}</td>
               <td data-label="${h(t("secrets.updated"))}">${h(fmtTime(secret.updatedAt))}</td>
               <td style="text-align:right;white-space:nowrap">
                 <button type="button" class="btn xs" data-secret-edit="${h(secret.name)}">${h(isSecret ? t("secrets.replace") : t("common.edit"))}</button>
@@ -53,7 +83,7 @@ export async function renderSecrets() {
             </tr>`;
                     })
                     .join("")
-                : `<tr><td colspan="5" class="empty">${h(t("secrets.empty"))}</td></tr>`
+                : `<tr><td colspan="6" class="empty">${h(t("secrets.empty"))}</td></tr>`
             }</tbody>
           </table>
         </div>
@@ -78,9 +108,16 @@ export async function renderSecrets() {
   view.querySelectorAll("[data-secret-delete]").forEach((button) => {
     button.addEventListener("click", async () => {
       const name = button.dataset.secretDelete;
+      const refs = Array.isArray(usageMap?.[name]) ? usageMap[name] : [];
+      const message = refs.length
+        ? t("secrets.deleteUsedMessage", {
+            name,
+            workflows: refs.map((ref) => ref.displayName || ref.workflow).join(", "),
+          })
+        : t("secrets.deleteMessage", { name });
       const ok = await confirmDialog(
         t("secrets.deleteTitle"),
-        t("secrets.deleteMessage", { name }),
+        message,
         t("secrets.deleteConfirm")
       );
       if (!ok) return;

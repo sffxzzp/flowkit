@@ -6,6 +6,7 @@ import { KvRepo } from "./store/kv.ts";
 import { RunRepo } from "./store/runs.ts";
 import { SecretRepo } from "./store/secrets.ts";
 import type {
+  DailyRunSummary,
   DataStoreInfo,
   KVEntry,
   RunLog,
@@ -14,6 +15,7 @@ import type {
   StoredEvent,
   StoredStep,
   Suspension,
+  WorkflowHealthSummary,
   WorkflowMeta,
   WorkflowStepRow,
   WorkflowVersion,
@@ -22,6 +24,7 @@ import type {
 import { WorkflowRepo, type StepWriteInput } from "./store/workflows.ts";
 
 export type {
+  DailyRunSummary,
   DataStoreInfo,
   KVEntry,
   RunLog,
@@ -30,6 +33,7 @@ export type {
   StoredEvent,
   StoredStep,
   Suspension,
+  WorkflowHealthSummary,
   WorkflowMeta,
   WorkflowStepRow,
   WorkflowVersion,
@@ -106,8 +110,8 @@ export class Store {
     this.runs.markRunRunning(id);
   }
 
-  markRunSuspended(id: string): void {
-    this.runs.markRunSuspended(id);
+  markRunSuspended(id: string, durationMs?: number): void {
+    this.runs.markRunSuspended(id, durationMs);
   }
 
   getRunStatus(id: string): string | undefined {
@@ -137,8 +141,17 @@ export class Store {
     this.runs.saveStepMeta(runId, step, language, source);
   }
 
-  getRun(id: string): { run: RunRecord; steps: StepRecord[]; logs: RunLog[] } | undefined {
+  getRun(id: string): {
+    run: RunRecord;
+    steps: StepRecord[];
+    logs: RunLog[];
+    customExports?: Record<string, unknown>;
+  } | undefined {
     return this.runs.getRun(id);
+  }
+
+  saveRunCustomExports(runId: string, exports: Record<string, unknown>): void {
+    this.runs.saveRunCustomExports(runId, exports);
   }
 
   listRuns(workflow?: string, limit = 50): RunRecord[] {
@@ -161,6 +174,22 @@ export class Store {
 
   listChildRuns(parentRunId: string): RunRecord[] {
     return this.runs.listChildRuns(parentRunId);
+  }
+
+  runDailySummary(days: number): DailyRunSummary[] {
+    return this.runs.runDailySummary(days);
+  }
+
+  workflowHealthSummary(days: number): WorkflowHealthSummary[] {
+    return this.runs.workflowHealthSummary(days);
+  }
+
+  workflowHealth(workflow: string, days = 7): WorkflowHealthSummary {
+    return this.runs.workflowHealth(workflow, days);
+  }
+
+  recentFailures(days: number, limit = 5): RunRecord[] {
+    return this.runs.recentFailures(days, limit);
   }
 
   listUnfinishedRuns(): RunRecord[] {
@@ -275,6 +304,8 @@ export class Store {
     enabled?: boolean;
     activeVersion?: number | null;
     source?: string | null;
+    muteAlerts?: boolean;
+    errorWebhook?: string | null;
   }): void {
     this.workflows.upsertWorkflowMeta(input);
   }

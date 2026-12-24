@@ -2,8 +2,9 @@ import type { Event } from "../../sdk/types.ts";
 import { runBus } from "../../runtime/bus.ts";
 import { requestCancel } from "../../runtime/cancel.ts";
 import { dispatch, newEventId } from "../../runtime/dispatch.ts";
+import { runDetail } from "../../runtime/insights.ts";
 import type { RouteRequest } from "../context.ts";
-import { parseMaybe, sendJson, type Router } from "../router.ts";
+import { sendJson, type Router } from "../router.ts";
 
 const TERMINAL_STATUSES = new Set(["succeeded", "failed", "exited", "timed_out", "cancelled"]);
 
@@ -96,40 +97,12 @@ export function registerRunRoutes(router: Router<RouteRequest>): void {
   });
 
   router.get("/api/runs/{id}", /^\/api\/runs\/([^/]+)$/, ({ res, ctx }, [id]) => {
-    const { store } = ctx.runtime;
-    const detail = store.getRun(id);
+    const detail = runDetail(ctx.runtime.store, id);
     if (!detail) {
       sendJson(res, 404, { error: "run not found" });
       return;
     }
-    const displayNameFor = (workflow: string): string | null =>
-      store.getWorkflowMeta(workflow)?.displayName ?? null;
-    const parentId = detail.run.parent_run_id ?? null;
-    const parentDetail = parentId ? store.getRun(parentId) : undefined;
-    const parentRun = parentDetail
-      ? {
-          id: parentDetail.run.id,
-          workflow: parentDetail.run.workflow,
-          displayName: displayNameFor(parentDetail.run.workflow),
-          status: parentDetail.run.status,
-          startedAt: parentDetail.run.started_at,
-        }
-      : null;
-    const childRuns = store.listChildRuns(id).map((child) => ({
-      id: child.id,
-      workflow: child.workflow,
-      displayName: displayNameFor(child.workflow),
-      status: child.status,
-      startedAt: child.started_at,
-      durationMs: child.duration_ms,
-    }));
-    sendJson(res, 200, {
-      run: detail.run,
-      steps: detail.steps.map((step) => ({ ...step, data: parseMaybe(step.data) })),
-      logs: detail.logs,
-      parentRun,
-      childRuns,
-    });
+    sendJson(res, 200, detail);
   });
 
   router.post("/api/runs/{id}/cancel", /^\/api\/runs\/([^/]+)\/cancel$/, ({ res, ctx }, [id]) => {

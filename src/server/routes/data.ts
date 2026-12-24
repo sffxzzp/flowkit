@@ -1,3 +1,4 @@
+import { collectSecretUsage } from "../../runtime/secret-usage.ts";
 import type { RouteRequest } from "../context.ts";
 import { parseMaybe, readJson, sendJson, type Router } from "../router.ts";
 
@@ -131,6 +132,10 @@ export function registerDataRoutes(router: Router<RouteRequest>): void {
 
   router.get("/api/secrets", "/api/secrets", ({ res, ctx }) => {
     sendJson(res, 200, ctx.runtime.store.listSecrets());
+  });
+
+  router.get("/api/secrets/usage", "/api/secrets/usage", ({ res, ctx }) => {
+    sendJson(res, 200, collectSecretUsage(ctx.runtime));
   });
 
   router.put("/api/secrets", "/api/secrets", async ({ req, res, ctx }) => {

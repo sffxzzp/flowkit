@@ -63,6 +63,7 @@ function planWorkflow(raw: unknown, index: number): PlannedWorkflow {
     concurrency: nullableNumber(value.concurrency, "concurrency", name),
     maxQueue: nullableNumber(value.maxQueue, "maxQueue", name),
     syncResponse: typeof value.syncResponse === "boolean" ? value.syncResponse : null,
+    muteAlerts: value.muteAlerts === true,
     source: null,
   };
   return {

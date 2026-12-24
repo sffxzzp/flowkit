@@ -17,7 +17,7 @@ export async function renderSettings() {
   const runtimeLabels = { node: "Node / Bun", python: "Python", bash: "Bash", go: "Go" };
   topbarTitle(
     t("settings.title"),
-    `<a href="#/">${h(t("settings.crumb"))}</a><span class="sep">/</span><span>${h(t("settings.title"))}</span>`
+    `<a href="#/workflows">${h(t("settings.crumb"))}</a><span class="sep">/</span><span>${h(t("settings.title"))}</span>`
   );
 
   view.innerHTML = `
