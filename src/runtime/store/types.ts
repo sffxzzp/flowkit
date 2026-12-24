@@ -12,6 +12,7 @@ export interface RunRecord {
   error: string | null;
   attempts: number;
   parent_run_id?: string | null;
+  dismissed_at?: string | null;
 }
 
 export interface RunLog {

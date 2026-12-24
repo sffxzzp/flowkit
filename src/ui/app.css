@@ -1298,8 +1298,9 @@ dialog form { display: flex; flex-direction: column; max-height: calc(100vh - 42
   .dash-kpi-value { font-size: 20px; }
   .dash-toolbar .spacer { display: none; }
   .dash-columns { grid-template-columns: minmax(0, 1fr); }
-  .dash-trend { padding: 6px 4px 2px; overflow: hidden; }
-  .dash-trend-svg { height: 180px; }
+  .dash-trend { padding: 8px 8px 6px; overflow: hidden; }
+  .dash-y-axis, .dash-trend-svg { height: 148px; }
+  .dash-x-label { font-size: 10px; }
   .dash-legend { gap: 6px 10px; }
   .dash-unhealthy-actions .btn, .dash-failure-head .btn { height: 30px; min-height: 30px; }
   .dashboard, .dash-columns, .dash-col-main, .dash-list-card { min-width: 0; max-width: 100%; }
@@ -1362,10 +1363,14 @@ dialog form { display: flex; flex-direction: column; max-height: calc(100vh - 42
 .dash-bar.seg-exited { fill: #64748b; }
 .dash-bar.seg-failed { fill: #f43f5e; }
 .dash-bar.seg-cancelled { fill: #94a3b8; }
-.dash-trend { position: relative; padding: 10px 12px 6px; }
-.dash-trend-svg { display: block; width: 100%; height: 210px; overflow: visible; }
-.dash-grid-line { stroke: var(--border-subtle); stroke-width: 1; stroke-dasharray: 3 4; }
-.dash-axis-text { fill: var(--text-muted); font-size: 10px; font-family: var(--mono); }
+.dash-trend { position: relative; padding: 12px 14px 10px; }
+.dash-trend-chart { display: flex; align-items: stretch; gap: 8px; }
+.dash-y-axis { display: flex; flex-direction: column; justify-content: space-between; height: 176px; flex: 0 0 auto; min-width: 22px; text-align: right; font-size: 11px; line-height: 1; font-family: var(--mono); color: var(--text-muted); padding: 2px 0; font-variant-numeric: tabular-nums; }
+.dash-trend-main { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 6px; }
+.dash-trend-svg { display: block; width: 100%; height: 176px; overflow: visible; }
+.dash-x-axis { display: grid; align-items: center; }
+.dash-x-label { text-align: center; font-size: 11px; line-height: 1.2; font-family: var(--mono); color: var(--text-muted); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-variant-numeric: tabular-nums; }
+.dash-grid-line { stroke: var(--border-subtle); stroke-width: 1; stroke-dasharray: 3 4; vector-effect: non-scaling-stroke; }
 .dash-bar-track { fill: var(--bg-hover); opacity: 0.5; }
 .dash-bar-hit { cursor: default; }
 .dash-trend-empty { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; color: var(--text-muted); font-size: 12px; pointer-events: none; }

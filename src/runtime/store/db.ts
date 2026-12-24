@@ -14,7 +14,8 @@ CREATE TABLE IF NOT EXISTS runs (
   event TEXT,
   error TEXT,
   attempts INTEGER NOT NULL DEFAULT 0,
-  parent_run_id TEXT
+  parent_run_id TEXT,
+  dismissed_at TEXT
 );
 CREATE INDEX IF NOT EXISTS runs_by_workflow ON runs (workflow, started_at DESC);
 CREATE INDEX IF NOT EXISTS runs_by_status ON runs (status, started_at DESC);
@@ -211,6 +212,9 @@ export class StoreDb {
     }
     if (!runCols.has("parent_run_id")) {
       this.db.exec("ALTER TABLE runs ADD COLUMN parent_run_id TEXT");
+    }
+    if (!runCols.has("dismissed_at")) {
+      this.db.exec("ALTER TABLE runs ADD COLUMN dismissed_at TEXT");
     }
     this.db.exec("CREATE INDEX IF NOT EXISTS runs_by_parent ON runs (parent_run_id)");
 

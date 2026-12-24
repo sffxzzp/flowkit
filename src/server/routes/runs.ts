@@ -194,6 +194,16 @@ export function registerRunRoutes(router: Router<RouteRequest>): void {
     sendJson(res, 202, { ok: true, runId: id, status: "running" });
   });
 
+  router.post("/api/runs/{id}/dismiss", /^\/api\/runs\/([^/]+)\/dismiss$/, ({ res, ctx }, [id]) => {
+    const detail = ctx.runtime.store.getRun(id);
+    if (!detail) {
+      sendJson(res, 404, { error: "run not found" });
+      return;
+    }
+    ctx.runtime.store.dismissRun(id);
+    sendJson(res, 200, { ok: true, id });
+  });
+
   router.post("/api/runs/{id}/replay", /^\/api\/runs\/([^/]+)\/replay$/, ({ res, ctx }, [id]) => {
     const detail = ctx.runtime.store.getRun(id);
     if (!detail) {

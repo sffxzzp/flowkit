@@ -93,13 +93,10 @@ function kpiCardsHtml(summary) {
 
 function trendSvg(daily) {
   const W = 720;
-  const H = 210;
-  const padL = 10;
-  const padR = 10;
-  const padT = 14;
-  const padB = 28;
-  const plotH = H - padT - padB;
-  const plotW = W - padL - padR;
+  const plotH = 176;
+  const padT = 4;
+  const padB = 4;
+  const innerH = plotH - padT - padB;
   const list = Array.isArray(daily) ? daily : [];
   const total = list.reduce(
     (sum, day) =>
@@ -122,32 +119,37 @@ function trendSvg(daily) {
         Number(day.cancelled ?? 0)
     )
   );
-  const slot = plotW / Math.max(1, list.length);
-  const barW = Math.min(34, Math.max(5, slot * 0.62));
+  const count = Math.max(1, list.length);
+  const slot = W / count;
+  const barW = Math.min(34, Math.max(5, slot * 0.52));
   const grid = [0, 0.5, 1]
     .map((fraction) => {
-      const y = padT + plotH * fraction;
-      const value = Math.round(max * (1 - fraction));
-      return `<line x1="${padL}" y1="${y.toFixed(1)}" x2="${W - padR}" y2="${y.toFixed(1)}" class="dash-grid-line" />
-        <text x="${padL}" y="${(y - 4).toFixed(1)}" class="dash-axis-text">${value}</text>`;
+      const y = padT + innerH * fraction;
+      return `<line x1="0" y1="${y.toFixed(1)}" x2="${W}" y2="${y.toFixed(1)}" class="dash-grid-line" />`;
     })
     .join("");
   const labelStep = Math.max(1, Math.ceil(list.length / 7));
+  const xLabels = list
+    .map((day, index) => {
+      const showLabel = index % labelStep === 0 || index === list.length - 1;
+      return `<span class="dash-x-label">${showLabel ? h(String(day.date || "").slice(5)) : ""}</span>`;
+    })
+    .join("");
   const bars = list
     .map((day, index) => {
       const succeeded = Number(day.succeeded ?? 0);
       const exited = Number(day.exited ?? 0);
       const failed = Number(day.failed ?? 0) + Number(day.timedOut ?? 0);
       const cancelled = Number(day.cancelled ?? 0);
-      const x = padL + index * slot + (slot - barW) / 2;
-      const scale = plotH / max;
+      const x = index * slot + (slot - barW) / 2;
+      const scale = innerH / max;
       const segments = [
         { key: "succeeded", value: succeeded, cls: "seg-succeeded" },
         { key: "exited", value: exited, cls: "seg-exited" },
         { key: "failed", value: failed, cls: "seg-failed" },
         { key: "cancelled", value: cancelled, cls: "seg-cancelled" },
       ];
-      let cursor = padT + plotH;
+      let cursor = padT + innerH;
       const rects = segments
         .map((segment) => {
           if (segment.value <= 0) return "";
@@ -163,27 +165,30 @@ function trendSvg(daily) {
         timedOut: Number(day.timedOut ?? 0),
         exited,
       });
-      const showLabel = index % labelStep === 0 || index === list.length - 1;
-      const label = showLabel
-        ? `<text x="${(x + barW / 2).toFixed(1)}" y="${H - 8}" text-anchor="middle" class="dash-axis-text">${h(
-            String(day.date || "").slice(5)
-          )}</text>`
-        : "";
       return `<g class="dash-bar-group" data-testid="dashboard-trend-bar" data-date="${h(day.date)}">
         <title>${h(tooltip)}</title>
-        <rect x="${x.toFixed(1)}" y="${padT}" width="${barW.toFixed(1)}" height="${plotH}" rx="2" class="dash-bar-track" />
+        <rect x="${x.toFixed(1)}" y="${padT}" width="${barW.toFixed(1)}" height="${innerH}" rx="2" class="dash-bar-track" />
         ${rects}
-        <rect x="${x.toFixed(1)}" y="${padT}" width="${barW.toFixed(1)}" height="${plotH}" fill="transparent" class="dash-bar-hit" />
-        ${label}
+        <rect x="${x.toFixed(1)}" y="${padT}" width="${barW.toFixed(1)}" height="${innerH}" fill="transparent" class="dash-bar-hit" />
       </g>`;
     })
     .join("");
-  return `<svg viewBox="0 0 ${W} ${H}" class="dash-trend-svg" role="img" aria-label="${h(
-    t("dashboard.trend")
-  )}" data-testid="dashboard-trend-svg" preserveAspectRatio="none">
-    ${grid}
-    ${bars}
-  </svg>${total === 0 ? `<div class="dash-trend-empty">${h(t("dashboard.trendEmpty"))}</div>` : ""}`;
+  return `<div class="dash-trend-chart">
+    <div class="dash-y-axis" aria-hidden="true">
+      <span>${max}</span>
+      <span>${Math.round(max * 0.5)}</span>
+      <span>0</span>
+    </div>
+    <div class="dash-trend-main">
+      <svg viewBox="0 0 ${W} ${plotH}" class="dash-trend-svg" role="img" aria-label="${h(
+        t("dashboard.trend")
+      )}" data-testid="dashboard-trend-svg" preserveAspectRatio="none">
+        ${grid}
+        ${bars}
+      </svg>
+      <div class="dash-x-axis" style="grid-template-columns:repeat(${count},minmax(0,1fr))" aria-hidden="true">${xLabels}</div>
+    </div>
+  </div>${total === 0 ? `<div class="dash-trend-empty">${h(t("dashboard.trendEmpty"))}</div>` : ""}`;
 }
 
 function unhealthyHtml(list) {
@@ -229,6 +234,7 @@ function recentFailuresHtml(list) {
           <span class="spacer"></span>
           <a class="btn xs" href="#/runs/${encodeURIComponent(run.id)}" data-testid="dashboard-failure-log">${h(t("dashboard.viewLog"))}</a>
           <button type="button" class="btn xs" data-replay-run="${h(run.id)}" data-testid="dashboard-failure-replay">${h(t("dashboard.replay"))}</button>
+          <button type="button" class="btn xs ghost" data-dismiss-run="${h(run.id)}" data-testid="dashboard-failure-dismiss">${h(t("dashboard.dismiss"))}</button>
         </div>
         ${run.error ? `<div class="dash-row-error" title="${h(run.error)}">${h(run.error)}</div>` : ""}
       </div>`;
@@ -377,6 +383,21 @@ function bindDashboard() {
         const res = await api(`/api/runs/${encodeURIComponent(id)}/replay`, "POST", {});
         toast(t("dashboard.replayStarted"));
         if (res?.runId) location.hash = "#/runs/" + encodeURIComponent(res.runId);
+      } catch (err) {
+        toast(err?.message || String(err), "err");
+        button.disabled = false;
+      }
+    });
+  });
+  view.querySelectorAll("[data-dismiss-run]").forEach((button) => {
+    button.addEventListener("click", async () => {
+      const id = button.dataset.dismissRun;
+      if (!id) return;
+      button.disabled = true;
+      try {
+        await api(`/api/runs/${encodeURIComponent(id)}/dismiss`, "POST", {});
+        toast(t("dashboard.dismissed"));
+        await loadDashboard();
       } catch (err) {
         toast(err?.message || String(err), "err");
         button.disabled = false;

@@ -192,6 +192,10 @@ export class Store {
     return this.runs.recentFailures(days, limit);
   }
 
+  dismissRun(id: string): boolean {
+    return this.runs.dismissRun(id);
+  }
+
   listUnfinishedRuns(): RunRecord[] {
     return this.runs.listUnfinishedRuns();
   }

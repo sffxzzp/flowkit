@@ -268,6 +268,77 @@ test("GET /api/dashboard aggregates KPIs, daily buckets, unhealthy list, crons a
   assert.deepEqual(okView.health7d, { runs: 1, failures: 0 });
 });
 
+test("Dashboard hides recovered workflow failures and supports dismissing recent failures", async () => {
+  await importWorkflow({
+    name: "dash-recover",
+    displayName: "Dashboard Recover",
+    triggers: [{ type: "manual" }],
+    steps: [
+      {
+        name: "maybe",
+        language: "node",
+        code: 'export default defineComponent({ async run({ steps }) { if (steps.trigger.event?.fail) throw new Error("temporary failure"); return { ok: true }; } });',
+      },
+    ],
+  });
+
+  // 1. Fail first -> appears in both unhealthy and recentFailures.
+  const firstFail = await runWorkflow("dash-recover", { fail: true });
+  assert.equal(firstFail.run.status, "failed");
+  const afterFail = await call("/api/dashboard?days=7");
+  assert.equal(afterFail.status, 200);
+  assert.ok(afterFail.body.unhealthy.some((row: any) => row.workflow === "dash-recover"));
+  assert.ok(afterFail.body.recentFailures.some((row: any) => row.id === firstFail.run.id));
+
+  // 2. Subsequent successful run -> disappears from both unhealthy and recentFailures.
+  const recovered = await runWorkflow("dash-recover", { fail: false });
+  assert.equal(recovered.run.status, "succeeded");
+  const afterRecover = await call("/api/dashboard?days=7");
+  assert.equal(afterRecover.status, 200);
+  assert.equal(
+    afterRecover.body.unhealthy.some((row: any) => row.workflow === "dash-recover"),
+    false,
+    "recovered workflow must not appear in unhealthy"
+  );
+  assert.equal(
+    afterRecover.body.recentFailures.some((row: any) => row.workflow === "dash-recover"),
+    false,
+    "recovered workflow's prior failure must not appear in recentFailures"
+  );
+  const wfAfterRecover = await call("/api/workflows");
+  const recoverView = wfAfterRecover.body.find((wf: any) => wf.name === "dash-recover");
+  assert.equal(recoverView.health7d.failures, 0, "workflows list health7d must clear after recovery");
+
+  // 3. Fail again, then dismiss manually -> disappears from recentFailures, unhealthy and health7d.
+  const secondFail = await runWorkflow("dash-recover", { fail: true });
+  assert.equal(secondFail.run.status, "failed");
+  const beforeDismiss = await call("/api/dashboard?days=7");
+  assert.ok(beforeDismiss.body.recentFailures.some((row: any) => row.id === secondFail.run.id));
+  assert.ok(beforeDismiss.body.unhealthy.some((row: any) => row.workflow === "dash-recover"));
+
+  const dismissed = await call(`/api/runs/${encodeURIComponent(secondFail.run.id)}/dismiss`, {
+    method: "POST",
+    body: "{}",
+  });
+  assert.equal(dismissed.status, 200, dismissed.raw);
+  assert.equal(dismissed.body.ok, true);
+
+  const afterDismiss = await call("/api/dashboard?days=7");
+  assert.equal(
+    afterDismiss.body.recentFailures.some((row: any) => row.id === secondFail.run.id),
+    false,
+    "dismissed failure must not appear in recentFailures"
+  );
+  assert.equal(
+    afterDismiss.body.unhealthy.some((row: any) => row.workflow === "dash-recover"),
+    false,
+    "workflow with all unresolved failures dismissed must not appear in unhealthy"
+  );
+  const wfAfterDismiss = await call("/api/workflows");
+  const dismissedView = wfAfterDismiss.body.find((wf: any) => wf.name === "dash-recover");
+  assert.equal(dismissedView.health7d.failures, 0, "workflows list health7d must clear after dismiss");
+});
+
 /* --------------------------------------------------------- 2. alert overrides */
 
 test("muteAlerts silences alerts, errorWebhook overrides global, and bundles never leak alert URLs", async () => {

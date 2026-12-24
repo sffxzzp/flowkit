@@ -320,23 +320,48 @@ export class RunRepo {
       .all(workflow, sinceIso);
     let runs = 0;
     let succeeded = 0;
-    let failed = 0;
-    let timedOut = 0;
+    let totalFailed = 0;
     for (const row of rows) {
       runs += row.count;
       if (row.status === "succeeded") succeeded += row.count;
-      else if (row.status === "failed") failed += row.count;
-      else if (row.status === "timed_out") timedOut += row.count;
+      else if (row.status === "failed" || row.status === "timed_out") totalFailed += row.count;
     }
-    const failures = failed + timedOut;
-    const denominator = succeeded + failures;
-    const last = this.db
-      .query<{ started_at: string; error: string | null }, [string, string]>(
-        `SELECT started_at, error FROM runs
-         WHERE workflow = ? AND status IN ('failed', 'timed_out') AND started_at >= ?
-         ORDER BY started_at DESC LIMIT 1`
+    const unresolved = this.db
+      .query<{ count: number }, [string, string]>(
+        `SELECT COUNT(*) AS count FROM runs r
+         WHERE r.workflow = ?
+           AND r.status IN ('failed', 'timed_out')
+           AND r.started_at >= ?
+           AND r.dismissed_at IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM runs ok
+             WHERE ok.workflow = r.workflow
+               AND ok.status IN ('succeeded', 'exited')
+               AND (ok.started_at > r.started_at OR (ok.started_at = r.started_at AND ok.rowid > r.rowid))
+           )`
       )
       .get(workflow, sinceIso);
+    const failures = unresolved?.count ?? 0;
+    const denominator = succeeded + totalFailed;
+    const last =
+      failures > 0
+        ? this.db
+            .query<{ started_at: string; error: string | null }, [string, string]>(
+              `SELECT r.started_at, r.error FROM runs r
+               WHERE r.workflow = ?
+                 AND r.status IN ('failed', 'timed_out')
+                 AND r.started_at >= ?
+                 AND r.dismissed_at IS NULL
+                 AND NOT EXISTS (
+                   SELECT 1 FROM runs ok
+                   WHERE ok.workflow = r.workflow
+                     AND ok.status IN ('succeeded', 'exited')
+                     AND (ok.started_at > r.started_at OR (ok.started_at = r.started_at AND ok.rowid > r.rowid))
+                 )
+               ORDER BY r.started_at DESC, r.rowid DESC LIMIT 1`
+            )
+            .get(workflow, sinceIso)
+        : null;
     return {
       workflow,
       runs,
@@ -347,7 +372,7 @@ export class RunRepo {
     };
   }
 
-  /** Run count, failures, success rate and last error per workflow in the window. */
+  /** Run count, unresolved failures, success rate and last error per workflow in the window. */
   workflowHealthSummary(days: number): WorkflowHealthSummary[] {
     const since = this.windowStartIso(days);
     const workflows = this.db
@@ -367,10 +392,26 @@ export class RunRepo {
     const capped = Math.max(1, Math.min(50, Math.trunc(limit)));
     return this.db
       .query<RunRecord, [string, number]>(
-        `SELECT * FROM runs WHERE status IN ('failed', 'timed_out') AND started_at >= ?
-         ORDER BY started_at DESC LIMIT ?`
+        `SELECT r.* FROM runs r
+         WHERE r.status IN ('failed', 'timed_out')
+           AND r.started_at >= ?
+           AND r.dismissed_at IS NULL
+           AND NOT EXISTS (
+             SELECT 1 FROM runs ok
+             WHERE ok.workflow = r.workflow
+               AND ok.status IN ('succeeded', 'exited')
+               AND (ok.started_at > r.started_at OR (ok.started_at = r.started_at AND ok.rowid > r.rowid))
+           )
+         ORDER BY r.started_at DESC, r.rowid DESC LIMIT ?`
       )
       .all(since, capped);
+  }
+
+  dismissRun(id: string): boolean {
+    const result = this.db
+      .query("UPDATE runs SET dismissed_at = ? WHERE id = ? AND status IN ('failed', 'timed_out')")
+      .run(nowIso(), id);
+    return Number(result.changes) > 0;
   }
 
   listUnfinishedRuns(): RunRecord[] {
