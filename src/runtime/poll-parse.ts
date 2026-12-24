@@ -35,6 +35,15 @@ export function itemId(item: unknown, field?: string): string {
   return createHash("sha1").update(stableJson(item)).digest("hex");
 }
 
+function fromCodePointSafe(codePoint: number, fallback: string): string {
+  if (!Number.isFinite(codePoint) || codePoint < 0 || codePoint > 0x10ffff) return fallback;
+  try {
+    return String.fromCodePoint(codePoint);
+  } catch {
+    return fallback;
+  }
+}
+
 function decodeXmlEntities(input: string): string {
   return input.replace(
     /&(#x[0-9a-fA-F]+|#\d+|amp|lt|gt|quot|apos);/g,
@@ -53,11 +62,11 @@ function decodeXmlEntities(input: string): string {
         default: {
           if (code.startsWith("#x") || code.startsWith("#X")) {
             const parsed = Number.parseInt(code.slice(2), 16);
-            return Number.isFinite(parsed) ? String.fromCodePoint(parsed) : entity;
+            return fromCodePointSafe(parsed, entity);
           }
           if (code.startsWith("#")) {
             const parsed = Number.parseInt(code.slice(1), 10);
-            return Number.isFinite(parsed) ? String.fromCodePoint(parsed) : entity;
+            return fromCodePointSafe(parsed, entity);
           }
           return entity;
         }

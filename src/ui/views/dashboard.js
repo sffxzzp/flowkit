@@ -11,8 +11,6 @@ import {
   view,
   workflowDisplayName,
 } from "../lib/dom.js";
-import { onLangChange } from "../lib/i18n.js";
-
 const WINDOW_OPTIONS = [
   { days: 1, labelKey: "dashboard.days1" },
   { days: 7, labelKey: "dashboard.days7" },
@@ -20,7 +18,6 @@ const WINDOW_OPTIONS = [
 ];
 
 let countdownTimer = null;
-let lastPayload = null;
 
 function clearCountdown() {
   if (countdownTimer) {
@@ -355,7 +352,6 @@ function renderDashboardBody(data) {
 async function loadDashboard() {
   const days = state.dashboard.days;
   const data = await api(`/api/dashboard?days=${encodeURIComponent(String(days))}`);
-  lastPayload = data;
   renderDashboardBody(data);
   bindDashboard();
 }
@@ -416,10 +412,5 @@ export async function renderDashboard() {
     showLoadError(err);
   }
 }
-
-onLangChange(() => {
-  if (!document.getElementById("dashboard-view")) return;
-  if (lastPayload) renderDashboardBody(lastPayload);
-});
 
 export { relativeCountdown };

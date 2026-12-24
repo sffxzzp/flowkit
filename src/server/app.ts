@@ -354,7 +354,13 @@ export function startApp(options: AppOptions): {
         }
         ctx.activeStreams.clear();
         server.close((err) => (err ? reject(err) : resolveClose()));
-        (server as { closeIdleConnections?: () => void }).closeIdleConnections?.();
+        const httpServer = server as {
+          closeIdleConnections?: () => void;
+          closeAllConnections?: () => void;
+        };
+        httpServer.closeIdleConnections?.();
+        // Streams are ended above, so remaining keep-alive sockets must not hold shutdown open.
+        httpServer.closeAllConnections?.();
       }),
   };
 }

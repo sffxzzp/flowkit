@@ -72,6 +72,10 @@ export function registerSystemRoutes(router: Router<RouteRequest>): void {
       res.end();
     };
     if (Array.isArray(body)) {
+      if (body.length === 0) {
+        sendJson(res, 200, { jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } });
+        return;
+      }
       const responses: JsonRpcResponse[] = [];
       for (const item of body) {
         const response = await handleMcpMessage(backend, item);

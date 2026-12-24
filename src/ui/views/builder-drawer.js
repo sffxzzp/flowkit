@@ -79,6 +79,7 @@ async function sendWebhookSimulation() {
   } catch (err) {
     ui.webhookSim = { running: false, result: null, error: err?.message || String(err) };
     renderDrawer();
+    revealWebhookResult();
     return;
   }
   ui.webhookSim = { running: true, result: null, error: null };
@@ -92,6 +93,18 @@ async function sendWebhookSimulation() {
     ui.webhookSim = { running: false, result: null, error: err?.message || String(err) };
   }
   renderDrawer();
+  revealWebhookResult();
+}
+
+function revealWebhookResult() {
+  const body = $(".fkb-drawer-body");
+  const target = $("[data-testid='webhook-sim-result']");
+  if (!body || !target) return;
+  const bodyRect = body.getBoundingClientRect();
+  const targetRect = target.getBoundingClientRect();
+  if (targetRect.top > bodyRect.bottom - 48) {
+    body.scrollTop += targetRect.top - bodyRect.top - 8;
+  }
 }
 
 async function loadWorkflowHistory() {

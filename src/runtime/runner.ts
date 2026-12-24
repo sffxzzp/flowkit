@@ -632,7 +632,7 @@ export async function execute(
       void notifyFailure(store, workflow, event, result);
       const errorEvent = store.getSetting("error_event");
       const isSelfErrorEvent = event.type === "event" && event.name === errorEvent;
-      if (errorEvent && !isSelfErrorEvent && options.emit) {
+      if (errorEvent && !isSelfErrorEvent && options.emit && !workflow.muteAlerts) {
         try {
           options.emit(
             errorEvent,

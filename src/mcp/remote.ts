@@ -11,7 +11,7 @@ class RemoteApiError extends Error {
   }
 }
 
-const TERMINAL = new Set(["succeeded", "failed", "exited", "timed_out", "cancelled"]);
+const TERMINAL = new Set(["succeeded", "failed", "exited", "timed_out", "cancelled", "suspended"]);
 
 function toStepDef(step: Record<string, unknown>): WorkflowStepDef {
   const kind = typeof step.kind === "string" ? step.kind : "code";
@@ -177,6 +177,22 @@ export function createRemoteMcpBackend(baseUrl: string, token?: string): McpBack
           : `steps are required to create workflow "${name}"`
       );
     }
+    let nextErrorWebhook = input.errorWebhook;
+    if (nextErrorWebhook !== undefined) {
+      if (nextErrorWebhook === null) {
+        // Explicit clear.
+      } else if (typeof nextErrorWebhook !== "string") {
+        throw new Error("errorWebhook must be a string or null");
+      } else {
+        const trimmed = nextErrorWebhook.trim();
+        if (!trimmed) nextErrorWebhook = null;
+        else if (!/^https?:\/\//i.test(trimmed)) {
+          throw new Error("errorWebhook must be an http(s) URL");
+        } else {
+          nextErrorWebhook = trimmed;
+        }
+      }
+    }
     const pick = <T>(value: T | undefined, fallback: T): T => (value === undefined ? fallback : value);
     const bundleWorkflow = {
       name,
@@ -199,10 +215,28 @@ export function createRemoteMcpBackend(baseUrl: string, token?: string): McpBack
       workflows: [bundleWorkflow],
       onConflict: existing ? "overwrite" : "skip",
     });
-    if (input.errorWebhook !== undefined) {
-      await request("PATCH", `/api/workflows/${encodeURIComponent(name)}`, {
-        errorWebhook: input.errorWebhook,
-      });
+    if (nextErrorWebhook !== undefined) {
+      const previousErrorWebhook =
+        existing && typeof existing.errorWebhook === "string" ? existing.errorWebhook : null;
+      try {
+        await request("PATCH", `/api/workflows/${encodeURIComponent(name)}`, {
+          errorWebhook: nextErrorWebhook,
+        });
+      } catch (err) {
+        // Keep upsert all-or-nothing when the follow-up PATCH fails.
+        try {
+          if (existing) {
+            await request("PATCH", `/api/workflows/${encodeURIComponent(name)}`, {
+              errorWebhook: previousErrorWebhook,
+            });
+          } else {
+            await request("DELETE", `/api/workflows/${encodeURIComponent(name)}`);
+          }
+        } catch {
+          // best-effort rollback
+        }
+        throw err;
+      }
     }
     return { ok: true, created: !existing, name, workflow: await getWorkflow(name) };
   };

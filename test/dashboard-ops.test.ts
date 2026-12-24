@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
 import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createServer, type Server } from "node:http";
-import { mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { afterAll, beforeAll, test } from "bun:test";
 import { parseRss } from "../src/runtime/poll-parse.ts";
 import { drainDispatchedRuns } from "../src/runtime/dispatch.ts";
@@ -291,7 +291,7 @@ test("muteAlerts silences alerts, errorWebhook overrides global, and bundles nev
 
   const settings = await call("/api/settings", {
     method: "PUT",
-    body: JSON.stringify({ error_webhook: globalUrl, alert_after_failures: 1 }),
+    body: JSON.stringify({ error_webhook: globalUrl, alert_after_failures: 1, error_event: "alert_evt" }),
   });
   assert.equal(settings.status, 200);
 
@@ -313,15 +313,26 @@ test("muteAlerts silences alerts, errorWebhook overrides global, and bundles nev
       triggers: [{ type: "manual" }],
       steps: [{ name: "boom", language: "node", code: FAIL_CODE }],
     });
+    await importWorkflow({
+      name: "alert-listener",
+      triggers: [{ type: "event", name: "alert_evt" }],
+      steps: [{ name: "capture", language: "bash", code: "echo alert-event-captured" }],
+    });
 
     const mutedRun = await runWorkflow("alert-muted");
     assert.equal(mutedRun.run.status, "failed");
     await sleep(350);
     assert.equal(hits.length, 0, "muteAlerts workflow must not call any alert webhook");
+    assert.equal(
+      runtime.store.listRuns("alert-listener", 10).length,
+      0,
+      "muteAlerts workflow must not emit error_event alerts"
+    );
 
     const overrideRun = await runWorkflow("alert-override");
     assert.equal(overrideRun.run.status, "failed");
     await waitFor(() => hits.some((hit) => hit.path === "/override"));
+    await waitFor(() => runtime.store.listRuns("alert-listener", 10).length >= 1);
     assert.equal(
       hits.some((hit) => hit.path === "/global" && hit.body.includes("alert-override")),
       false,
@@ -389,11 +400,75 @@ test("muteAlerts silences alerts, errorWebhook overrides global, and bundles nev
   } finally {
     await call("/api/settings", {
       method: "PUT",
-      body: JSON.stringify({ error_webhook: "", alert_after_failures: 1 }),
+      body: JSON.stringify({ error_webhook: "", alert_after_failures: 1, error_event: "" }),
     });
     await new Promise<void>((resolveClose) => alertServer!.close(() => resolveClose()));
     alertServer = undefined;
   }
+});
+
+test("alert metadata survives disk seeding, TypeScript import, sync, and TS export round-trip", async () => {
+  const sdkPath = resolve(process.cwd(), "src/sdk/index.ts");
+  const source = (name: string, url: string) => `import { defineWorkflow } from ${JSON.stringify(sdkPath)};
+
+export default defineWorkflow(${JSON.stringify(
+    {
+      name,
+      triggers: [{ type: "manual" }],
+      muteAlerts: true,
+      errorWebhook: url,
+      steps: [{ name: "noop", language: "bash", code: "echo ok" }],
+    },
+    null,
+    2
+  )});
+`;
+
+  writeFileSync(join(workflowsDir, "meta-disk.ts"), source("meta-disk", "https://hooks.example.test/disk"), "utf8");
+  await loadRuntimeWorkflows(runtime);
+  const seeded = runtime.store.getWorkflowMeta("meta-disk");
+  assert.equal(seeded?.muteAlerts, true);
+  assert.equal(seeded?.errorWebhook, "https://hooks.example.test/disk");
+  const seededDisk = runtime.workflows.find((wf) => wf.name === "meta-disk");
+  assert.equal(seededDisk?.errorWebhook, "https://hooks.example.test/disk");
+
+  const importedRes = await call("/api/workflows/import", {
+    method: "POST",
+    body: JSON.stringify({
+      filename: "meta-import.ts",
+      content: source("meta-import", "https://hooks.example.test/import"),
+    }),
+  });
+  assert.equal(importedRes.status, 200, importedRes.raw);
+  const importedView = await call("/api/workflows/meta-import");
+  assert.equal(importedView.body.muteAlerts, true);
+  assert.equal(importedView.body.errorWebhook, "https://hooks.example.test/import");
+
+  writeFileSync(join(workflowsDir, "meta-sync.ts"), source("meta-sync", "https://hooks.example.test/sync-old"), "utf8");
+  await loadRuntimeWorkflows(runtime);
+  // Replace the source file under a new basename so the module cache picks up the edit.
+  renameSync(join(workflowsDir, "meta-sync.ts"), join(workflowsDir, "meta-sync-v2.ts"));
+  writeFileSync(join(workflowsDir, "meta-sync-v2.ts"), source("meta-sync", "https://hooks.example.test/sync-new"), "utf8");
+  const syncRes = await call("/api/workflows/meta-sync/sync", { method: "POST", body: "{}" });
+  assert.equal(syncRes.status, 200, syncRes.raw);
+  assert.equal(syncRes.body.muteAlerts, true);
+  assert.equal(syncRes.body.errorWebhook, "https://hooks.example.test/sync-new");
+
+  // Exported TypeScript keeps muteAlerts, omits the webhook URL, and re-imports cleanly.
+  const exported = await call("/api/workflows/meta-disk/export");
+  assert.equal(exported.status, 200);
+  const exportedText = String(exported.raw);
+  assert.ok(exportedText.includes("muteAlerts"));
+  assert.equal(exportedText.includes("hooks.example.test"), false);
+  const roundtripSource = exportedText.replace(/"name":\s*"meta-disk"/, '"name": "meta-roundtrip"');
+  const roundtripRes = await call("/api/workflows/import", {
+    method: "POST",
+    body: JSON.stringify({ filename: "meta-roundtrip.ts", content: roundtripSource }),
+  });
+  assert.equal(roundtripRes.status, 200, roundtripRes.raw);
+  const roundtripView = await call("/api/workflows/meta-roundtrip");
+  assert.equal(roundtripView.body.muteAlerts, true);
+  assert.equal(roundtripView.body.errorWebhook, null);
 });
 
 /* ------------------------------------------------------- 3. secret usage map */
@@ -671,6 +746,12 @@ test("poll supports RSS 2.0, Atom CDATA and text change detection with priming a
     assert.equal(rssItems[0].title, "Tom & Jerry ©");
     assert.equal(rssItems[0].link, "https://example.com/x? a=1&b=2");
     assert.equal(rssItems[0].id, "https://example.com/x? a=1&b=2");
+    const weirdEntities = parseRss(
+      `<rss><channel><item><title>Bad &#x110000; &nbsp; &#999999999999;</title></item></channel></rss>`
+    );
+    assert.equal(weirdEntities.length, 1);
+    assert.ok(weirdEntities[0].title.includes("&#x110000;"));
+    assert.ok(weirdEntities[0].title.includes("&nbsp;"));
 
     await importWorkflow({
       name: "poll-rss",
@@ -1180,6 +1261,183 @@ test("POST /api/mcp reuses auth and supports initialize, notification 202, tools
   assert.equal(missingRun.body.result.isError, true);
   const unknownWorkflow = await callTool("get_workflow", { name: "missing-wf" });
   assert.equal(unknownWorkflow.body.result.isError, true);
+
+  const missingJsonrpc = await call("/api/mcp", {
+    method: "POST",
+    body: JSON.stringify({ id: ++mcpHttpId, method: "ping" }),
+  });
+  assert.equal(missingJsonrpc.status, 200);
+  assert.equal(missingJsonrpc.body.error?.code, -32600);
+
+  const nullId = await call("/api/mcp", {
+    method: "POST",
+    body: JSON.stringify({ jsonrpc: "2.0", id: null, method: "ping" }),
+  });
+  assert.equal(nullId.status, 200);
+  assert.equal(nullId.body.id, null);
+  assert.deepEqual(nullId.body.result, {});
+
+  const badArgs = await call("/api/mcp", {
+    method: "POST",
+    body: JSON.stringify({
+      jsonrpc: "2.0",
+      id: ++mcpHttpId,
+      method: "tools/call",
+      params: { name: "list_workflows", arguments: [] },
+    }),
+  });
+  assert.equal(badArgs.status, 200);
+  assert.equal(badArgs.body.error?.code, -32602);
+
+  const emptyBatch = await call("/api/mcp", { method: "POST", body: "[]" });
+  assert.equal(emptyBatch.status, 200);
+  assert.equal(emptyBatch.body.error?.code, -32600);
+});
+
+test("remote MCP mode proxies REST and keeps upsert atomic, payloads intact, and secrets hidden", async () => {
+  const remoteData = join(root, "remote-mcp-data");
+  mkdirSync(remoteData, { recursive: true });
+  const env: NodeJS.ProcessEnv = { ...process.env };
+  env.FLOWKIT_DATA_DIR = remoteData;
+  env.FLOWKIT_WORKFLOWS = join(root, "remote-mcp-workflows");
+  env.FLOWKIT_URL = base;
+  env.FLOWKIT_TOKEN = TOKEN;
+  const child: ChildProcessWithoutNullStreams = spawn(process.execPath, ["src/cli.ts", "mcp"], {
+    cwd: process.cwd(),
+    env,
+    stdio: ["pipe", "pipe", "pipe"],
+  });
+  let stdoutBuffer = "";
+  let stderr = "";
+  const pendingLines: string[] = [];
+  const waiters: Array<(line: string) => void> = [];
+  child.stdout.setEncoding("utf8");
+  child.stdout.on("data", (chunk: string) => {
+    stdoutBuffer += chunk;
+    let index = stdoutBuffer.indexOf("\n");
+    while (index !== -1) {
+      const line = stdoutBuffer.slice(0, index).replace(/\r$/, "");
+      stdoutBuffer = stdoutBuffer.slice(index + 1);
+      if (line.trim()) {
+        const waiter = waiters.shift();
+        if (waiter) waiter(line);
+        else pendingLines.push(line);
+      }
+      index = stdoutBuffer.indexOf("\n");
+    }
+  });
+  child.stderr.setEncoding("utf8");
+  child.stderr.on("data", (chunk: string) => {
+    stderr += chunk;
+  });
+  const nextLine = (timeoutMs = 15_000): Promise<string> =>
+    new Promise((resolveLine, rejectLine) => {
+      const existing = pendingLines.shift();
+      if (existing) {
+        resolveLine(existing);
+        return;
+      }
+      const timer = setTimeout(() => {
+        rejectLine(new Error(`timed out waiting for remote MCP stdout; stderr=${stderr}`));
+      }, timeoutMs);
+      waiters.push((line) => {
+        clearTimeout(timer);
+        resolveLine(line);
+      });
+    });
+  let nextId = 0;
+  const rpc = async (method: string, params?: unknown): Promise<any> => {
+    const id = ++nextId;
+    child.stdin.write(`${JSON.stringify({ jsonrpc: "2.0", id, method, params })}\n`);
+    const raw = await nextLine();
+    const parsed = JSON.parse(raw);
+    assert.equal(parsed.id, id, `response id mismatch for ${method}: ${raw}`);
+    return parsed;
+  };
+  const callRemoteTool = async (name: string, args: Record<string, unknown>): Promise<any> => {
+    const response = await rpc("tools/call", { name, arguments: args });
+    assert.ok(response.result, `tool ${name} failed: ${JSON.stringify(response)}`);
+    return response;
+  };
+
+  try {
+    const init = await rpc("initialize", {
+      protocolVersion: "2024-11-05",
+      capabilities: {},
+      clientInfo: { name: "remote-test" },
+    });
+    assert.equal(init.result.protocolVersion, "2024-11-05");
+
+    const listed = await callRemoteTool("list_workflows", {});
+    const listedData = parseToolContent(listed);
+    const httpWf = listedData.find((wf: any) => wf.name === "mcp-http-wf");
+    assert.ok(httpWf);
+    assert.deepEqual(httpWf.health7d, { runs: 1, failures: 0 });
+    assert.equal(listed.result.content[0].text.includes("hooks.example.test"), false);
+
+    const invalid = await callRemoteTool("upsert_workflow", {
+      name: "mcp-remote-invalid",
+      triggers: [{ type: "manual" }],
+      steps: [{ name: "noop", language: "bash", code: "echo ok" }],
+      errorWebhook: "ftp://bad.example.test/hook",
+    });
+    assert.equal(invalid.result.isError, true);
+    const afterInvalid = await call("/api/workflows/mcp-remote-invalid");
+    assert.equal(afterInvalid.status, 404, "failed remote upsert must not leave a partial workflow");
+
+    const remoteSecret = "https://hooks.example.test/remote-hidden";
+    const upsert = await callRemoteTool("upsert_workflow", {
+      name: "mcp-remote-wf",
+      triggers: [{ type: "manual" }],
+      steps: [
+        {
+          name: "echo",
+          language: "node",
+          code: "export default defineComponent({ async run({ steps }) { return { got: steps.trigger.event }; } });",
+        },
+      ],
+      muteAlerts: true,
+      errorWebhook: remoteSecret,
+    });
+    const upsertData = parseToolContent(upsert);
+    assert.equal(upsertData.created, true);
+    assert.equal(upsertData.workflow.muteAlerts, true);
+    assert.equal(upsertData.workflow.errorWebhookConfigured, true);
+    assert.equal(upsert.result.content[0].text.includes(remoteSecret), false);
+
+    const run = await callRemoteTool("run_workflow", {
+      name: "mcp-remote-wf",
+      wait: true,
+      payload: "hello-remote",
+    });
+    const runData = parseToolContent(run);
+    assert.equal(runData.status, "succeeded");
+    const detail = await callRemoteTool("get_run", { id: runData.runId });
+    const detailData = parseToolContent(detail);
+    assert.equal(detailData.steps[0].data.$return_value.got, "hello-remote");
+
+    const got = await callRemoteTool("get_workflow", { name: "mcp-remote-wf" });
+    assert.equal(got.result.content[0].text.includes(remoteSecret), false);
+    assert.equal(parseToolContent(got).errorWebhookConfigured, true);
+  } finally {
+    child.kill();
+    await new Promise<void>((resolveExit) => {
+      if (child.exitCode !== null || child.signalCode !== null) {
+        resolveExit();
+        return;
+      }
+      const timer = setTimeout(() => {
+        child.kill("SIGKILL");
+        resolveExit();
+      }, 2_000);
+      child.once("exit", () => {
+        clearTimeout(timer);
+        resolveExit();
+      });
+    });
+    // Let the server observe the closed client sockets before afterAll closes it.
+    await sleep(100);
+  }
 });
 
 let mcpHttpId = 10;

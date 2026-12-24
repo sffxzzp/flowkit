@@ -255,6 +255,8 @@ export function registerWorkflowCrudRoutes(router: Router<RouteRequest>): void {
             concurrency: imported.concurrency ?? null,
             maxQueue: imported.maxQueue ?? null,
             syncResponse: imported.syncResponse ?? null,
+            muteAlerts: imported.muteAlerts === true,
+            errorWebhook: optionalErrorWebhook(imported.errorWebhook),
             source: null,
           }),
           enabled: imported.enabled !== false,
@@ -514,6 +516,10 @@ export function registerWorkflowCrudRoutes(router: Router<RouteRequest>): void {
           maxQueue: fromDisk.maxQueue ?? null,
           syncResponse: fromDisk.syncResponse ?? null,
           muteAlerts: typeof fromDisk.muteAlerts === "boolean" ? fromDisk.muteAlerts : undefined,
+          errorWebhook:
+            typeof fromDisk.errorWebhook === "string" && fromDisk.errorWebhook.trim()
+              ? fromDisk.errorWebhook.trim()
+              : undefined,
           source: fromDisk.source ?? null,
         }),
         enabled: fromDisk.enabled !== false,
@@ -544,14 +550,20 @@ export function registerWorkflowCrudRoutes(router: Router<RouteRequest>): void {
         return;
       }
     }
+    const hasPayload =
+      body !== null && typeof body === "object" && !Array.isArray(body) && "payload" in body;
+    let payload: unknown = hasPayload ? (body as Record<string, unknown>).payload : {};
+    if (action === "trigger") {
+      payload =
+        payload !== null && typeof payload === "object" && !Array.isArray(payload)
+          ? { ...(payload as object), manualTrigger: true }
+          : { manualTrigger: true };
+    }
     const event: Event = {
       id: newEventId(),
       type: "manual",
       at: new Date().toISOString(),
-      payload: {
-        ...(body?.payload && typeof body.payload === "object" ? (body.payload as object) : {}),
-        ...(action === "trigger" ? { manualTrigger: true } : {}),
-      },
+      payload,
       headers: {},
       query: {},
     };

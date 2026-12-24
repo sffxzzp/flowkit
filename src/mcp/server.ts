@@ -1,5 +1,6 @@
 import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
+import { StringDecoder } from "node:string_decoder";
 import { DASHBOARD_DAYS } from "../runtime/insights.ts";
 import { MCP_TOOLS, type ListRunsInput, type McpBackend, type UpsertWorkflowInput } from "./tools.ts";
 
@@ -207,15 +208,18 @@ async function handleToolsCall(
   id: string | number | null,
   rawParams: unknown
 ): Promise<JsonRpcResponse> {
-  const params =
-    rawParams && typeof rawParams === "object" && !Array.isArray(rawParams)
-      ? (rawParams as Record<string, unknown>)
-      : {};
+  if (rawParams !== undefined && (!rawParams || typeof rawParams !== "object" || Array.isArray(rawParams))) {
+    return rpcError(id, -32602, "params must be an object");
+  }
+  const params = (rawParams as Record<string, unknown> | undefined) ?? {};
   const name = typeof params.name === "string" ? params.name : "";
-  const args =
-    params.arguments && typeof params.arguments === "object" && !Array.isArray(params.arguments)
-      ? (params.arguments as Record<string, unknown>)
-      : {};
+  if (
+    params.arguments !== undefined &&
+    (!params.arguments || typeof params.arguments !== "object" || Array.isArray(params.arguments))
+  ) {
+    return rpcError(id, -32602, "arguments must be an object");
+  }
+  const args = (params.arguments as Record<string, unknown> | undefined) ?? {};
   if (!MCP_TOOLS.some((tool) => tool.name === name)) {
     return rpcError(id, -32602, `Unknown tool: ${name || "(missing)"}`);
   }
@@ -245,13 +249,20 @@ export async function handleMcpMessage(
     return rpcError(null, -32600, "Invalid Request");
   }
   const message = raw as Record<string, unknown>;
-  const idValue = message.id;
-  const hasId = typeof idValue === "string" || typeof idValue === "number";
-  const id = hasId ? (idValue as string | number) : null;
-  if (typeof message.method !== "string" || !message.method) {
-    return hasId ? rpcError(id, -32600, "Invalid Request") : null;
+  if (message.jsonrpc !== "2.0") return rpcError(null, -32600, "Invalid Request");
+  const hasIdField = Object.prototype.hasOwnProperty.call(message, "id");
+  let id: string | number | null = null;
+  if (hasIdField) {
+    const idValue = message.id;
+    if (idValue !== null && typeof idValue !== "string" && typeof idValue !== "number") {
+      return rpcError(null, -32600, "Invalid Request");
+    }
+    id = idValue === null ? null : (idValue as string | number);
   }
-  if (!hasId) return null;
+  if (typeof message.method !== "string" || !message.method) {
+    return hasIdField ? rpcError(id, -32600, "Invalid Request") : null;
+  }
+  if (!hasIdField) return null;
   try {
     switch (message.method) {
       case "initialize":
@@ -289,6 +300,7 @@ export function serveMcpStdio(backend: McpBackend, streams: McpStreams = {}): Pr
   const input = streams.input ?? process.stdin;
   const output = streams.output ?? process.stdout;
   return new Promise((resolveDone) => {
+    const decoder = new StringDecoder("utf8");
     let buffer = "";
     let chain: Promise<void> = Promise.resolve();
     let finished = false;
@@ -308,6 +320,10 @@ export function serveMcpStdio(backend: McpBackend, streams: McpStreams = {}): Pr
             return;
           }
           if (Array.isArray(parsed)) {
+            if (parsed.length === 0) {
+              write({ jsonrpc: "2.0", id: null, error: { code: -32600, message: "Invalid Request" } });
+              return;
+            }
             const responses: JsonRpcResponse[] = [];
             for (const item of parsed) {
               const res = await handleMcpMessage(backend, item);
@@ -324,7 +340,7 @@ export function serveMcpStdio(backend: McpBackend, streams: McpStreams = {}): Pr
         });
     };
     input.on("data", (chunk: Buffer | string) => {
-      buffer += chunk.toString();
+      buffer += typeof chunk === "string" ? chunk : decoder.write(chunk);
       let index = buffer.indexOf("\n");
       while (index !== -1) {
         handleLine(buffer.slice(0, index));
@@ -335,6 +351,7 @@ export function serveMcpStdio(backend: McpBackend, streams: McpStreams = {}): Pr
     const finish = (): void => {
       if (finished) return;
       finished = true;
+      buffer += decoder.end();
       if (buffer.trim()) {
         handleLine(buffer);
         buffer = "";
