@@ -181,6 +181,11 @@ function renderTriggerEditor(host) {
       renderMainArea();
       return;
     }
+    if (event.target.matches?.("select[data-f='format']")) {
+      builder.ui.triggerDraft = readTriggerRows();
+      renderMainArea();
+      return;
+    }
     if (event.target.matches?.("[data-cron-preset]")) {
       const preset = event.target.value;
       if (preset && preset !== "__custom__") {
@@ -265,7 +270,7 @@ function defaultTriggerFor(type) {
   if (type === "webhook") return { type: "webhook", path: `/hooks/${name}`, method: "POST" };
   if (type === "cron") return { type: "cron", schedule: "0 8 * * *", timezone: localTimezone() || undefined };
   if (type === "poll")
-    return { type: "poll", url: "https://example.com/items.json", interval: 60, method: "GET" };
+    return { type: "poll", url: "https://example.com/items.json", interval: 60, method: "GET", format: "json" };
   if (type === "event") return { type: "event", name: "my-event" };
   return { type: "manual" };
 }
@@ -320,12 +325,39 @@ function triggerFieldsHtml(trigger) {
           <span>${h(t("triggers.catchUp"))}</span>
         </label>`;
     }
-    case "poll":
+    case "poll": {
+      const format = trigger.format === "rss" || trigger.format === "text" ? trigger.format : "json";
+      const pathField =
+        format === "rss"
+          ? field("path", "triggers.pathRss", trigger.path, t("triggers.pathRssPlaceholder"))
+          : format === "text"
+            ? field("path", "triggers.pathText", trigger.path, t("triggers.pathTextPlaceholder"))
+            : field("path", "triggers.itemsPath", trigger.path, "data.items");
+      const idFieldHtml =
+        format === "text"
+          ? ""
+          : format === "rss"
+            ? field("idField", "triggers.idFieldRss", trigger.idField, t("triggers.idFieldRssPlaceholder"))
+            : field("idField", "triggers.idField", trigger.idField, "id");
+      const hintKey =
+        format === "rss"
+          ? "triggers.pollHintRss"
+          : format === "text"
+            ? "triggers.pollHintText"
+            : "triggers.pollHintJson";
       return `
+        <div class="fkb-field">
+          <label>${h(t("triggers.pollFormat"))}</label>
+          <select class="fkb-select fkb-input" data-f="format" data-testid="poll-format-select">
+            <option value="json" ${format === "json" ? "selected" : ""}>${h(t("triggers.pollFormatJson"))}</option>
+            <option value="rss" ${format === "rss" ? "selected" : ""}>${h(t("triggers.pollFormatRss"))}</option>
+            <option value="text" ${format === "text" ? "selected" : ""}>${h(t("triggers.pollFormatText"))}</option>
+          </select>
+        </div>
         ${field("url", "triggers.url", trigger.url, "https://example.com/items.json")}
         ${field("interval", "triggers.interval", trigger.interval ?? 60, "60", "number", 'min="10"')}
-        ${field("path", "triggers.itemsPath", trigger.path, "data.items")}
-        ${field("idField", "triggers.idField", trigger.idField, "id")}
+        ${pathField}
+        ${idFieldHtml}
         <div class="fkb-field">
           <label>${h(t("triggers.httpMethod"))}</label>
           <select class="fkb-select fkb-input" data-f="method">
@@ -339,7 +371,9 @@ function triggerFieldsHtml(trigger) {
               .join("")}
           </select>
         </div>
-        ${field("name", "triggers.optionalEventName", trigger.name, "poll")}`;
+        ${field("name", "triggers.optionalEventName", trigger.name, "poll")}
+        <div class="fkb-hint" style="grid-column:1/-1">${h(t(hintKey))}</div>`;
+    }
     case "event":
       return field("name", "triggers.eventName", trigger.name, "ping");
     case "manual":
@@ -421,12 +455,15 @@ function readTriggerRows() {
         catchUp: checked("catchUp") ? true : undefined,
       };
     } else if (type === "poll") {
+      const formatRaw = get("format");
+      const format = formatRaw === "rss" || formatRaw === "text" ? formatRaw : "json";
       next = {
         type: "poll",
         url: get("url"),
         interval: Number(get("interval") || 60),
+        format,
         path: get("path") || undefined,
-        idField: get("idField") || undefined,
+        idField: format === "text" ? undefined : get("idField") || undefined,
         method: get("method") ? get("method").toUpperCase() : undefined,
         name: get("name") || undefined,
       };

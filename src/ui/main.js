@@ -18,6 +18,7 @@ import { applyI18n, onLangChange, setLang } from "./lib/i18n.js";
 import { installPalette } from "./lib/palette.js";
 import { initTheme, onThemeChange, toggleTheme } from "./lib/theme.js";
 import { renderBuilder } from "./views/builder.js";
+import { renderDashboard } from "./views/dashboard.js";
 import { renderEvents } from "./views/events.js";
 import { clearRunLive, renderRun, renderRuns } from "./views/runs.js";
 import { renderSecrets } from "./views/secrets.js";
@@ -144,7 +145,10 @@ async function performRender(hash) {
   setBuilderChrome(Boolean(targetBuilder));
 
   try {
-    if (routePath === "/" || routePath === "") {
+    if (routePath === "/" || routePath === "" || routePath === "/dashboard") {
+      activeBuilderName = null;
+      await renderDashboard();
+    } else if (routePath === "/workflows") {
       activeBuilderName = null;
       await renderWorkflows();
     } else if (routePath === "/runs") {
@@ -176,9 +180,9 @@ async function performRender(hash) {
       activeBuilderName = null;
       topbarTitle(
         t("empty.notFoundTitle"),
-        `<a href="#/">${t("nav.workspace")}</a>`
+        `<a href="#/workflows">${t("nav.workspace")}</a>`
       );
-      view.innerHTML = `<div class="card empty"><h3>${t("empty.notFoundTitle")}</h3><div style="margin-bottom:12px">${t("empty.notFoundDesc")}</div><a class="btn primary" href="#/">${t("empty.backToWorkflows")}</a></div>`;
+      view.innerHTML = `<div class="card empty"><h3>${t("empty.notFoundTitle")}</h3><div style="margin-bottom:12px">${t("empty.notFoundDesc")}</div><a class="btn primary" href="#/workflows">${t("empty.backToWorkflows")}</a></div>`;
     }
     lastHash = location.hash || "#/";
   } catch (err) {

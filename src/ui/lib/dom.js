@@ -259,8 +259,8 @@ export function download(filename, text, type) {
 }
 
 export function setNav(hash) {
-  const segment = String(hash || "").replace(/^#/, "").split("/").filter(Boolean)[0] || "workflows";
-  const section = segment === "" ? "workflows" : segment;
+  const segment = String(hash || "").replace(/^#/, "").split("?")[0].split("/").filter(Boolean)[0] || "dashboard";
+  const section = segment === "" ? "dashboard" : segment;
   document.querySelectorAll(".nav-item").forEach((item) => {
     item.classList.toggle("active", item.dataset.nav === section);
   });
@@ -273,8 +273,8 @@ export function topbarTitle(title, crumbs = "") {
 
 export function renderError(err) {
   const message = err?.message || String(err || t("errors.generic"));
-  topbar.innerHTML = `<div class="topbar-title"><div class="crumbs"><a href="#/">${h(t("nav.workspace"))}</a></div><h1>${h(t("common.error"))}</h1></div>`;
-  view.innerHTML = `<div class="card pad"><div class="banner err"><strong>${h(message)}</strong></div><div style="margin-top:12px"><a class="btn" href="#/">${h(t("empty.backToWorkflows"))}</a></div></div>`;
+  topbar.innerHTML = `<div class="topbar-title"><div class="crumbs"><a href="#/workflows">${h(t("nav.workspace"))}</a></div><h1>${h(t("common.error"))}</h1></div>`;
+  view.innerHTML = `<div class="card pad"><div class="banner err"><strong>${h(message)}</strong></div><div style="margin-top:12px"><a class="btn" href="#/workflows">${h(t("empty.backToWorkflows"))}</a></div></div>`;
   console.error(err);
 }
 

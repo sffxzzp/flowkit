@@ -13,6 +13,7 @@ import { renameWorkflowWebhookTriggers } from "../../runtime/webhooks.ts";
 import {
   assertNoRouteConflicts,
   defaultStepCode,
+  optionalErrorWebhook,
   optionalNumber,
   validateTriggers,
   type RouteRequest,
@@ -199,6 +200,8 @@ export function registerWorkflowCrudRoutes(router: Router<RouteRequest>): void {
               concurrency: optionalNumber(body.concurrency, "concurrency"),
               maxQueue: optionalNumber(body.maxQueue, "maxQueue"),
               syncResponse: typeof body.syncResponse === "boolean" ? body.syncResponse : null,
+              muteAlerts: typeof body.muteAlerts === "boolean" ? body.muteAlerts : undefined,
+              errorWebhook: optionalErrorWebhook(body.errorWebhook),
               source: null,
             }),
             enabled: typeof body.enabled === "boolean" ? body.enabled : true,
@@ -286,12 +289,17 @@ export function registerWorkflowCrudRoutes(router: Router<RouteRequest>): void {
       sendJson(res, 400, { error: "enabled must be a boolean" });
       return;
     }
+    if (body.muteAlerts !== undefined && typeof body.muteAlerts !== "boolean") {
+      sendJson(res, 400, { error: "muteAlerts must be a boolean" });
+      return;
+    }
     try {
       let triggers: Trigger[] | undefined;
       if (body.triggers !== undefined) {
         triggers = validateTriggers(body.triggers);
         assertNoRouteConflicts(ctx.runtime, workflow.name, triggers);
       }
+      const errorWebhook = optionalErrorWebhook(body.errorWebhook);
       ctx.runtime.store.upsertWorkflowMeta({
         workflow: workflow.name,
         displayName:
@@ -322,6 +330,8 @@ export function registerWorkflowCrudRoutes(router: Router<RouteRequest>): void {
             ? (body.syncResponse as boolean | null)
             : undefined,
         enabled: typeof body.enabled === "boolean" ? body.enabled : undefined,
+        muteAlerts: typeof body.muteAlerts === "boolean" ? body.muteAlerts : undefined,
+        errorWebhook,
       });
       ctx.applyWorkflowEdits(workflow);
       await ctx.reload();
@@ -453,6 +463,8 @@ export function registerWorkflowCrudRoutes(router: Router<RouteRequest>): void {
             concurrency: workflow.concurrency ?? null,
             maxQueue: workflow.maxQueue ?? null,
             syncResponse: workflow.syncResponse ?? null,
+            muteAlerts: workflow.muteAlerts === true,
+            errorWebhook: workflow.errorWebhook ?? null,
             source: null,
           }),
           enabled: workflow.enabled !== false,
@@ -501,6 +513,7 @@ export function registerWorkflowCrudRoutes(router: Router<RouteRequest>): void {
           concurrency: fromDisk.concurrency ?? null,
           maxQueue: fromDisk.maxQueue ?? null,
           syncResponse: fromDisk.syncResponse ?? null,
+          muteAlerts: typeof fromDisk.muteAlerts === "boolean" ? fromDisk.muteAlerts : undefined,
           source: fromDisk.source ?? null,
         }),
         enabled: fromDisk.enabled !== false,

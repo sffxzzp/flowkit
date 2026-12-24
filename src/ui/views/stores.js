@@ -18,7 +18,7 @@ export async function renderStores() {
   const stores = await api("/api/data-stores");
   const actions = topbarTitle(
     t("stores.title"),
-    `<a href="#/">${h(t("nav.workspace"))}</a><span class="sep">/</span><span>${h(t("stores.title"))}</span>`
+    `<a href="#/workflows">${h(t("nav.workspace"))}</a><span class="sep">/</span><span>${h(t("stores.title"))}</span>`
   );
   actions.innerHTML = `<button type="button" class="btn primary" id="store-new" data-testid="new-store">+ ${h(t("stores.new"))}</button>`;
 

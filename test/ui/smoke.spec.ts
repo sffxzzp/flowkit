@@ -63,7 +63,7 @@ test("defaults to Obsidian Dark and toggles a persisted light/dark theme", async
 test("creates a workflow, adds a step, edits and saves it, then tests it with logs", async ({
   page,
 }) => {
-  await page.goto("/");
+  await page.goto("/#/workflows");
   await page.getByTestId("new-workflow").click();
   await expect(page.getByTestId("new-workflow-dialog")).toBeVisible();
   await page.locator("#dlg-foot button", { hasText: /cancel|取消/i }).click();
@@ -134,7 +134,7 @@ test("creates a workflow from a built-in template with all steps stored", async 
   page,
   request,
 }) => {
-  await page.goto("/");
+  await page.goto("/#/workflows");
   await page.getByTestId("new-workflow").click();
   await expect(page.getByTestId("new-workflow-dialog")).toBeVisible();
   await expect(page.getByTestId("new-wf-template")).toHaveValue("blank");
@@ -739,7 +739,7 @@ test("builder topbar overflow menu renders above the main content unclipped", as
 test("workflows list supports grid/list toggle, per-workflow run history, and card deletion", async ({
   page,
 }) => {
-  await page.goto("/");
+  await page.goto("/#/workflows");
   await expect(page.getByTestId("workflow-card").first()).toBeVisible();
 
   // Switch to list view and verify persistence across reload
@@ -767,7 +767,7 @@ test("workflows list supports grid/list toggle, per-workflow run history, and ca
   );
 
   // Switch back to card view and delete ui-created directly from its card
-  await page.goto("/");
+  await page.goto("/#/workflows");
   await page.getByTestId("view-grid").click();
   const createdCard = page.locator('[data-testid="workflow-card"][data-workflow="ui-created"]');
   await expect(createdCard).toBeVisible();
@@ -781,7 +781,7 @@ test("supports Chinese workflow names, categories, and visible env variables", a
   page,
   request,
 }) => {
-  await page.goto("/");
+  await page.goto("/#/workflows");
   await page.getByTestId("new-workflow").click();
   await page.getByTestId("new-workflow-name").fill("每日汇报");
   await page.getByTestId("new-workflow-category").fill("运营");
@@ -790,7 +790,7 @@ test("supports Chinese workflow names, categories, and visible env variables", a
   await expect(page).toHaveURL(/#\/workflows\/wf-/);
   await expect(page.locator(".fkb-wf-name")).toHaveText("每日汇报");
 
-  await page.goto("/");
+  await page.goto("/#/workflows");
   const filter = page.getByTestId("workflow-category-filter");
   await expect(filter).toBeVisible();
   await filter.selectOption("运营");
@@ -1086,7 +1086,7 @@ test("mobile layout keeps tools, scrollable filters, collapsible rail, and cappe
   );
 
   await page.setViewportSize({ width: 375, height: 812 });
-  await page.goto("/#/");
+  await page.goto("/#/workflows");
   await page.getByTestId("view-list").click();
   await expect(page.getByTestId("workflow-table").first()).toBeVisible();
   expect(
@@ -1143,5 +1143,133 @@ test("mobile add-step menu stays visible with a single step on a narrow screen",
     await expect(page.getByTestId("step-node")).toHaveCount(2);
   } finally {
     await request.delete("/api/workflows/ui-mobile-add");
+  }
+});
+
+test("dashboard is the default home with KPIs, SVG trend, window switch, failed filter and mobile layout", async ({
+  page,
+  request,
+}) => {
+  const imported = await request.post("/api/workflows/import", {
+    data: {
+      name: "ui-dash-fail",
+      triggers: [{ type: "manual" }],
+      steps: [
+        {
+          name: "boom",
+          language: "node",
+          code: "export default defineComponent({ async run() { throw new Error('dashboard failure fixture'); } });",
+        },
+      ],
+    },
+  });
+  expect(imported.status()).toBe(200);
+  try {
+    const started = await request.post("/api/workflows/ui-dash-fail/run", { data: { payload: {} } });
+    expect(started.status()).toBe(202);
+    const runId = (await started.json()).runId as string;
+    await expect
+      .poll(async () => (await (await request.get(`/api/runs/${runId}`)).json()).run?.status, {
+        timeout: 15_000,
+      })
+      .toBe("failed");
+
+    await page.goto("/");
+    await expect(page.getByTestId("dashboard-view")).toBeVisible();
+    await expect(page.getByTestId("nav-dashboard")).toHaveClass(/active/);
+    await expect(page.getByTestId("dashboard-kpi-workflows")).toBeVisible();
+    await expect(page.getByTestId("dashboard-kpi-runs")).toBeVisible();
+    await expect(page.getByTestId("dashboard-kpi-failures")).toContainText(/failed/i);
+    await expect(page.getByTestId("dashboard-kpi-queue")).toBeVisible();
+    await expect(page.getByTestId("dashboard-trend-svg")).toBeVisible();
+    await expect(page.getByTestId("dashboard-trend-bar")).toHaveCount(7);
+    await expect(
+      page.locator('[data-testid="dashboard-unhealthy-row"][data-workflow="ui-dash-fail"]')
+    ).toContainText(/dashboard failure fixture/);
+    await expect(page.getByTestId("dashboard-recent-failure").first()).toContainText(
+      /dashboard failure fixture/
+    );
+
+    await page.getByTestId("dashboard-days-1").click();
+    await expect(page.getByTestId("dashboard-view")).toHaveAttribute("data-days", "1");
+    await expect(page.getByTestId("dashboard-trend-bar")).toHaveCount(1);
+    await page.getByTestId("dashboard-days-14").click();
+    await expect(page.getByTestId("dashboard-view")).toHaveAttribute("data-days", "14");
+    await expect(page.getByTestId("dashboard-trend-bar")).toHaveCount(14);
+    await page.getByTestId("dashboard-days-7").click();
+    await expect(page.getByTestId("dashboard-view")).toHaveAttribute("data-days", "7");
+
+    await page.goto("/#/dashboard");
+    await expect(page.getByTestId("dashboard-view")).toBeVisible();
+
+    // Workflows page shows the 7-day failure badge and the failed-only filter.
+    await page.getByTestId("nav-workflows").click();
+    await expect(page).toHaveURL(/#\/workflows$/);
+    const failCard = page.locator('[data-testid="workflow-card"][data-workflow="ui-dash-fail"]');
+    await expect(failCard.getByTestId("workflow-failures")).toBeVisible();
+    await page.getByTestId("filter-failed-workflows").click();
+    await expect(failCard).toBeVisible();
+    await expect(page.locator('[data-testid="workflow-card"][data-workflow="ui-demo"]')).toHaveCount(0);
+    await page.getByTestId("filter-failed-workflows").click();
+    await expect(page.locator('[data-testid="workflow-card"][data-workflow="ui-demo"]')).toBeVisible();
+
+    await page.setViewportSize({ width: 375, height: 812 });
+    await page.goto("/");
+    await expect(page.getByTestId("dashboard-view")).toBeVisible();
+    await expect(page.getByTestId("dashboard-trend-svg")).toBeVisible();
+    expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth + 1)).toBe(
+      true
+    );
+  } finally {
+    await request.delete("/api/workflows/ui-dash-fail");
+  }
+});
+
+test("secrets page shows usage tags and warns before deleting a referenced secret", async ({
+  page,
+  request,
+}) => {
+  const usedSecret = await request.put("/api/secrets", {
+    data: { name: "USAGE_UI_TOKEN", value: "usage-ui-secret-value", isSecret: true },
+  });
+  expect(usedSecret.status()).toBe(200);
+  const unusedSecret = await request.put("/api/secrets", {
+    data: { name: "UNUSED_UI_KEY", value: "unused-ui-secret-value", isSecret: true },
+  });
+  expect(unusedSecret.status()).toBe(200);
+  const imported = await request.post("/api/workflows/import", {
+    data: {
+      name: "ui-secret-usage",
+      displayName: "Secret Usage Fixture",
+      triggers: [{ type: "manual" }],
+      steps: [
+        {
+          name: "use",
+          language: "node",
+          code: 'export default defineComponent({ async run({ $ }) { return { token: $.secret("USAGE_UI_TOKEN") }; } });',
+        },
+      ],
+    },
+  });
+  expect(imported.status()).toBe(200);
+  try {
+    await page.goto("/#/secrets");
+    const row = page.locator('[data-testid="secret-row"][data-secret-name="USAGE_UI_TOKEN"]');
+    await expect(row).toBeVisible();
+    const link = row.getByTestId("secret-usage-link");
+    await expect(link).toHaveText("Secret Usage Fixture");
+    await expect(link).toHaveAttribute("href", "#/workflows/ui-secret-usage");
+    await expect(page.locator("body")).not.toContainText("usage-ui-secret-value");
+
+    const unusedRow = page.locator('[data-testid="secret-row"][data-secret-name="UNUSED_UI_KEY"]');
+    await expect(unusedRow.getByTestId("secret-usage-none")).toBeVisible();
+
+    await row.locator("[data-secret-delete]").click();
+    await expect(page.getByTestId("confirm-dialog")).toContainText("Secret Usage Fixture");
+    await page.locator("#dlg-foot button", { hasText: /cancel|取消/i }).click();
+  } finally {
+    await request.delete("/api/workflows/ui-secret-usage");
+    await request.delete("/api/secrets/USAGE_UI_TOKEN");
+    await request.delete("/api/secrets/UNUSED_UI_KEY");
   }
 });

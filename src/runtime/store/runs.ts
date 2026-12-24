@@ -4,10 +4,12 @@ import {
   fromJson,
   nowIso,
   toJson,
+  type DailyRunSummary,
   type RunLog,
   type RunRecord,
   type StepRecord,
   type Suspension,
+  type WorkflowHealthSummary,
 } from "./types.ts";
 
 interface SuspensionRow {
@@ -240,6 +242,107 @@ export class RunRepo {
         "SELECT * FROM runs WHERE parent_run_id = ? ORDER BY started_at ASC LIMIT 100"
       )
       .all(parentRunId);
+  }
+
+  private windowStartIso(days: number): string {
+    const count = Math.max(1, Math.min(365, Math.trunc(Number.isFinite(days) ? days : 7)));
+    const now = new Date();
+    const start = new Date(
+      Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - (count - 1))
+    );
+    return start.toISOString();
+  }
+
+  /** Per-day run status counts for the last `days` UTC calendar days (including today). */
+  runDailySummary(days: number): DailyRunSummary[] {
+    const count = Math.max(1, Math.min(365, Math.trunc(Number.isFinite(days) ? days : 7)));
+    const now = new Date();
+    const dates: string[] = [];
+    for (let i = count - 1; i >= 0; i -= 1) {
+      const day = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() - i));
+      dates.push(day.toISOString().slice(0, 10));
+    }
+    const map = new Map<string, DailyRunSummary>();
+    for (const date of dates) {
+      map.set(date, { date, succeeded: 0, failed: 0, exited: 0, timedOut: 0, cancelled: 0 });
+    }
+    const rows = this.db
+      .query<{ date: string; status: string; count: number }, [string]>(
+        `SELECT substr(started_at, 1, 10) AS date, status, COUNT(*) AS count
+         FROM runs WHERE substr(started_at, 1, 10) >= ? GROUP BY date, status`
+      )
+      .all(dates[0]);
+    for (const row of rows) {
+      const bucket = map.get(row.date);
+      if (!bucket) continue;
+      if (row.status === "succeeded") bucket.succeeded += row.count;
+      else if (row.status === "failed") bucket.failed += row.count;
+      else if (row.status === "exited") bucket.exited += row.count;
+      else if (row.status === "timed_out") bucket.timedOut += row.count;
+      else if (row.status === "cancelled") bucket.cancelled += row.count;
+    }
+    return dates.map((date) => map.get(date)!);
+  }
+
+  private healthForWorkflow(workflow: string, sinceIso: string): WorkflowHealthSummary {
+    const rows = this.db
+      .query<{ status: string; count: number }, [string, string]>(
+        "SELECT status, COUNT(*) AS count FROM runs WHERE workflow = ? AND started_at >= ? GROUP BY status"
+      )
+      .all(workflow, sinceIso);
+    let runs = 0;
+    let succeeded = 0;
+    let failed = 0;
+    let timedOut = 0;
+    for (const row of rows) {
+      runs += row.count;
+      if (row.status === "succeeded") succeeded += row.count;
+      else if (row.status === "failed") failed += row.count;
+      else if (row.status === "timed_out") timedOut += row.count;
+    }
+    const failures = failed + timedOut;
+    const denominator = succeeded + failures;
+    const last = this.db
+      .query<{ started_at: string; error: string | null }, [string, string]>(
+        `SELECT started_at, error FROM runs
+         WHERE workflow = ? AND status IN ('failed', 'timed_out') AND started_at >= ?
+         ORDER BY started_at DESC LIMIT 1`
+      )
+      .get(workflow, sinceIso);
+    return {
+      workflow,
+      runs,
+      failures,
+      successRate: denominator > 0 ? Math.round((succeeded / denominator) * 1000) / 10 : 100,
+      lastFailedAt: last?.started_at ?? null,
+      lastError: last?.error ?? null,
+    };
+  }
+
+  /** Run count, failures, success rate and last error per workflow in the window. */
+  workflowHealthSummary(days: number): WorkflowHealthSummary[] {
+    const since = this.windowStartIso(days);
+    const workflows = this.db
+      .query<{ workflow: string }, [string]>(
+        "SELECT DISTINCT workflow FROM runs WHERE started_at >= ? ORDER BY workflow"
+      )
+      .all(since);
+    return workflows.map((row) => this.healthForWorkflow(row.workflow, since));
+  }
+
+  workflowHealth(workflow: string, days = 7): WorkflowHealthSummary {
+    return this.healthForWorkflow(workflow, this.windowStartIso(days));
+  }
+
+  recentFailures(days: number, limit = 5): RunRecord[] {
+    const since = this.windowStartIso(days);
+    const capped = Math.max(1, Math.min(50, Math.trunc(limit)));
+    return this.db
+      .query<RunRecord, [string, number]>(
+        `SELECT * FROM runs WHERE status IN ('failed', 'timed_out') AND started_at >= ?
+         ORDER BY started_at DESC LIMIT ?`
+      )
+      .all(since, capped);
   }
 
   listUnfinishedRuns(): RunRecord[] {

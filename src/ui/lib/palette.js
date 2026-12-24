@@ -22,7 +22,8 @@ function go(hash, force = false) {
 
 function pageActions() {
   return [
-    { id: "page-workflows", group: "pages", icon: "▦", label: t("palette.goWorkflows"), action: () => go("#/") },
+    { id: "page-dashboard", group: "pages", icon: "◫", label: t("palette.goDashboard"), action: () => go("#/") },
+    { id: "page-workflows", group: "pages", icon: "▦", label: t("palette.goWorkflows"), action: () => go("#/workflows") },
     { id: "page-runs", group: "pages", icon: "▶", label: t("palette.goRuns"), action: () => go("#/runs") },
     { id: "page-events", group: "pages", icon: "◔", label: t("palette.goEvents"), action: () => go("#/events") },
     { id: "page-stores", group: "pages", icon: "◫", label: t("palette.goStores"), action: () => go("#/stores") },
@@ -40,10 +41,10 @@ function actionCommands() {
     label: t("palette.newWorkflow"),
     hint: t("palette.newWorkflowHint"),
     action: () => {
-      if (location.hash === "#/" || location.hash === "" || location.hash === "#") {
+      if (location.hash === "#/workflows") {
         window.dispatchEvent(new CustomEvent("flowkit:new-workflow"));
       } else {
-        location.hash = "#/";
+        location.hash = "#/workflows";
         setTimeout(() => window.dispatchEvent(new CustomEvent("flowkit:new-workflow")), 220);
       }
     },

@@ -27,9 +27,14 @@ export interface ManualTrigger {
   name?: string;
 }
 
+export type PollFormat = "json" | "rss" | "text";
+
 /**
  * Poll an HTTP endpoint on an interval and emit one event per new item.
- * `path` is a dot path to the array in the response (default: the body itself).
+ * `format` selects the parser: JSON API (default), RSS 2.0 / Atom feed, or
+ * plain-text change detection. For `json`, `path` is a dot path to the array
+ * in the response (default: the body itself). For `text`, `path` is an
+ * optional regular expression that extracts the compared fragment.
  * `idField` is the field used to dedupe items (default: a JSON hash).
  */
 export interface PollTrigger {
@@ -43,6 +48,7 @@ export interface PollTrigger {
   headers?: Record<string, string>;
   body?: unknown;
   name?: string;
+  format?: PollFormat;
 }
 
 /** A workflow can emit a named event, which triggers workflows listening for it. */
@@ -240,6 +246,10 @@ export interface WorkflowConfig {
   retries?: number;
   /** Wait for the run and forward $.respond() output instead of 202. */
   syncResponse?: boolean;
+  /** Suppress failure webhook and error_event alerts for this workflow. */
+  muteAlerts?: boolean;
+  /** Workflow-level failure webhook URL; overrides the global setting when set. */
+  errorWebhook?: string | null;
   /** Declarative steps: editable in the UI and drawn in the builder. */
   steps?: WorkflowStepDef[];
   /** Imperative body. Optional when `steps` is given. */

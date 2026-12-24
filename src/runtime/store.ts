@@ -6,6 +6,7 @@ import { KvRepo } from "./store/kv.ts";
 import { RunRepo } from "./store/runs.ts";
 import { SecretRepo } from "./store/secrets.ts";
 import type {
+  DailyRunSummary,
   DataStoreInfo,
   KVEntry,
   RunLog,
@@ -14,6 +15,7 @@ import type {
   StoredEvent,
   StoredStep,
   Suspension,
+  WorkflowHealthSummary,
   WorkflowMeta,
   WorkflowStepRow,
   WorkflowVersion,
@@ -22,6 +24,7 @@ import type {
 import { WorkflowRepo, type StepWriteInput } from "./store/workflows.ts";
 
 export type {
+  DailyRunSummary,
   DataStoreInfo,
   KVEntry,
   RunLog,
@@ -30,6 +33,7 @@ export type {
   StoredEvent,
   StoredStep,
   Suspension,
+  WorkflowHealthSummary,
   WorkflowMeta,
   WorkflowStepRow,
   WorkflowVersion,
@@ -163,6 +167,22 @@ export class Store {
     return this.runs.listChildRuns(parentRunId);
   }
 
+  runDailySummary(days: number): DailyRunSummary[] {
+    return this.runs.runDailySummary(days);
+  }
+
+  workflowHealthSummary(days: number): WorkflowHealthSummary[] {
+    return this.runs.workflowHealthSummary(days);
+  }
+
+  workflowHealth(workflow: string, days = 7): WorkflowHealthSummary {
+    return this.runs.workflowHealth(workflow, days);
+  }
+
+  recentFailures(days: number, limit = 5): RunRecord[] {
+    return this.runs.recentFailures(days, limit);
+  }
+
   listUnfinishedRuns(): RunRecord[] {
     return this.runs.listUnfinishedRuns();
   }
@@ -275,6 +295,8 @@ export class Store {
     enabled?: boolean;
     activeVersion?: number | null;
     source?: string | null;
+    muteAlerts?: boolean;
+    errorWebhook?: string | null;
   }): void {
     this.workflows.upsertWorkflowMeta(input);
   }

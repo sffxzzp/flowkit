@@ -38,6 +38,7 @@ const META_FIELDS = [
   "concurrency",
   "maxQueue",
   "syncResponse",
+  "muteAlerts",
 ] as const;
 
 function findWorkflow(runtime: Runtime, name: string): Workflow {
@@ -131,8 +132,10 @@ function buildDiff(
   for (const field of META_FIELDS) {
     const rawBefore = snapshot.meta[field] ?? null;
     const rawNext = liveMeta[field] ?? null;
-    const before = field === "retries" ? rawBefore ?? 0 : rawBefore;
-    const next = field === "retries" ? rawNext ?? 0 : rawNext;
+    const normalize = (value: unknown): unknown =>
+      field === "muteAlerts" ? Boolean(value ?? false) : value;
+    const before = normalize(field === "retries" ? rawBefore ?? 0 : rawBefore);
+    const next = normalize(field === "retries" ? rawNext ?? 0 : rawNext);
     if (JSON.stringify(before) !== JSON.stringify(next)) {
       meta.push({ field, before, after: next });
     }

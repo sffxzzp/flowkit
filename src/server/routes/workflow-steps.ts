@@ -2,8 +2,9 @@ import type { Event, Workflow, WorkflowStepDef } from "../../sdk/types.ts";
 import { newEventId } from "../../runtime/dispatch.ts";
 import { execute } from "../../runtime/runner.ts";
 import { readSteps } from "../../runtime/steps.ts";
+import { webhookBase } from "../../runtime/webhooks.ts";
 import { defaultStepCode, stepInput, validateStepName, type RouteRequest } from "../context.ts";
-import { errorMessage, readJson, sendJson, type Router } from "../router.ts";
+import { errorMessage, parseMaybe, readJson, sendJson, type Router } from "../router.ts";
 
 function rejectCodeFirst(res: Parameters<typeof sendJson>[0], workflow: Workflow): boolean {
   if (workflow.declarative) return false;
@@ -15,6 +16,59 @@ function rejectCodeFirst(res: Parameters<typeof sendJson>[0], workflow: Workflow
 }
 
 export function registerWorkflowStepRoutes(router: Router<RouteRequest>): void {
+  router.post("/api/workflows/{name}/test-webhook", /^\/api\/workflows\/([^/]+)\/test-webhook$/, async ({ req, res, ctx }, [name]) => {
+    const workflow = ctx.requireWorkflow(res, name);
+    if (!workflow) return;
+    const webhookTrigger = workflow.triggers.find((trigger) => trigger.type === "webhook");
+    if (!webhookTrigger) {
+      sendJson(res, 400, { error: `workflow \"${workflow.name}\" has no webhook trigger` });
+      return;
+    }
+    const body = await readJson(req).catch(() => null);
+    const method =
+      typeof body?.method === "string" && body.method.trim()
+        ? body.method.trim().toUpperCase()
+        : webhookTrigger.method?.toUpperCase() ?? "POST";
+    const headers: Record<string, string> = {};
+    if (body?.headers && typeof body.headers === "object" && !Array.isArray(body.headers)) {
+      for (const [key, value] of Object.entries(body.headers as Record<string, unknown>)) {
+        headers[key.toLowerCase()] = String(value);
+      }
+    }
+    const query: Record<string, string> = {};
+    if (body?.query && typeof body.query === "object" && !Array.isArray(body.query)) {
+      for (const [key, value] of Object.entries(body.query as Record<string, unknown>)) {
+        query[key] = String(value);
+      }
+    }
+    const path = webhookBase(webhookTrigger) ?? `/hooks/${workflow.name}`;
+    const event: Event = {
+      id: newEventId("evt_test"),
+      type: "webhook",
+      at: new Date().toISOString(),
+      payload: body?.body === undefined ? null : body.body,
+      headers,
+      query,
+      method,
+      path,
+      url: `http://localhost${path}`,
+    };
+    const result = await execute(ctx.runtime.store, workflow, event, {
+      emit: ctx.emitter,
+      dryRun: true,
+    });
+    const detail = ctx.runtime.store.getRun(result.id);
+    sendJson(res, 200, {
+      runId: result.id,
+      status: result.status,
+      durationMs: result.durationMs,
+      response: result.response ?? null,
+      steps: (detail?.steps ?? []).map((step) => ({ ...step, data: parseMaybe(step.data) })),
+      logs: detail?.logs ?? [],
+      error: result.error ?? null,
+    });
+  });
+
   router.post("/api/workflows/{name}/steps/{step}/test", /^\/api\/workflows\/([^/]+)\/steps\/([^/]+)\/test$/, async ({ req, res, ctx }, [name, stepName]) => {
     const workflow = ctx.requireWorkflow(res, name);
     if (!workflow) return;

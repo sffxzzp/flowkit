@@ -62,7 +62,7 @@ export async function renderWorkflows() {
 
   const actions = topbarTitle(
     t("workflows.title"),
-    `<a href="#/">${h(t("workflows.crumb"))}</a><span class="sep">/</span><span>${h(t("workflows.title"))}</span>`
+    `<a href="#/workflows">${h(t("workflows.crumb"))}</a><span class="sep">/</span><span>${h(t("workflows.title"))}</span>`
   );
   actions.innerHTML = `
     <input class="search" id="wf-query" data-testid="workflow-search" type="search" placeholder="${h(t("workflows.searchPlaceholder"))}" value="${h(state.wfQuery)}" autocomplete="off">
@@ -109,6 +109,13 @@ export async function renderWorkflows() {
       } catch {
         /* storage unavailable */
       }
+      paintFilters();
+      paintWorkflowGrid();
+      return;
+    }
+    const failedToggle = event.target.closest("[data-only-failed]");
+    if (failedToggle) {
+      state.wfOnlyFailed = !state.wfOnlyFailed;
       paintFilters();
       paintWorkflowGrid();
       return;
@@ -211,12 +218,18 @@ function paintFilters() {
       </select>`
     : "";
   const mode = state.wfView === "list" ? "list" : "grid";
+  const failedWorkflowCount = (state.workflows || []).filter(
+    (wf) => Number(wf.health7d?.failures ?? 0) > 0
+  ).length;
   box.innerHTML =
     FILTERS.map(
       (filter) => `<button type="button" class="filter-pill${state.wfFilter === filter ? " active" : ""}" data-filter="${filter}" data-testid="filter-${filter}" aria-pressed="${state.wfFilter === filter}">
         ${h(labels[filter])}<span class="count">${c[filter] ?? 0}</span>
       </button>`
     ).join("") +
+    `<button type="button" class="filter-pill filter-failed${state.wfOnlyFailed ? " active" : ""}" data-only-failed data-testid="filter-failed-workflows" aria-pressed="${state.wfOnlyFailed}">
+      ${h(t("workflows.onlyFailed"))}<span class="count">${failedWorkflowCount}</span>
+    </button>` +
     `<span class="spacer"></span>
     ${categorySelect}
     <div class="view-toggle" role="group" aria-label="${h(t("workflows.title"))}">
@@ -250,6 +263,7 @@ function paintWorkflowGrid() {
   const category = state.wfCategory || "";
   const workflows = (state.workflows || []).filter((wf) => {
     if (!matchesFilter(wf, filter)) return false;
+    if (state.wfOnlyFailed && !(Number(wf.health7d?.failures ?? 0) > 0)) return false;
     if (category && (wf.category || "") !== category) return false;
     if (!query) return true;
     return (
@@ -301,6 +315,7 @@ function paintWorkflowGrid() {
               <span class="badge ${enabled ? "green" : "gray"}" data-testid="workflow-state" data-enabled="${enabled}"><span class="dot"></span>${h(enabled ? t("common.active") : t("common.paused"))}</span>
               ${wf.category ? `<span class="badge blue" data-testid="workflow-category">${h(wf.category)}</span>` : ""}
               ${wf.declarative === false ? `<span class="badge amber">${h(t("workflows.codeFirst"))}</span>` : ""}
+              ${Number(wf.health7d?.failures ?? 0) > 0 ? `<span class="badge red" data-testid="workflow-failures" title="${h(t("workflows.failed7d"))}">${h(t("workflows.failed7dShort", { count: Number(wf.health7d.failures) }))}</span>` : ""}
               ${version ? `<span class="badge purple" data-testid="workflow-version">v${h(version)}</span>` : ""}
               ${hasLiveDiff(wf) ? `<span class="badge amber">${h(t("workflows.unsnapshotted"))}</span>` : ""}
             </div>
@@ -350,6 +365,7 @@ function paintWorkflowGrid() {
             </span>
             ${wf.category ? `<span class="badge blue" data-testid="workflow-category">${h(wf.category)}</span>` : ""}
             ${wf.declarative === false ? `<span class="badge amber">${h(t("workflows.codeFirst"))}</span>` : ""}
+            ${Number(wf.health7d?.failures ?? 0) > 0 ? `<span class="badge red" data-testid="workflow-failures" title="${h(t("workflows.failed7d"))}">${h(t("workflows.failed7dShort", { count: Number(wf.health7d.failures) }))}</span>` : ""}
             ${hasLiveDiff(wf) ? `<span class="badge amber">${h(t("workflows.unsnapshotted"))}</span>` : ""}
           </div>
           <div class="cell-sub">${h(wf.description || (wf.displayName ? wf.name : t("workflows.noDescription")))}</div>

@@ -14,6 +14,7 @@ export interface BundleWorkflow {
   concurrency: number | null;
   maxQueue: number | null;
   syncResponse: boolean | null;
+  muteAlerts: boolean;
   enabled: boolean;
   steps: WorkflowStepDef[];
 }
@@ -54,6 +55,8 @@ export function exportBundle(
       concurrency: workflow.concurrency ?? null,
       maxQueue: workflow.maxQueue ?? null,
       syncResponse: workflow.syncResponse ?? null,
+      muteAlerts: workflow.muteAlerts === true || meta?.muteAlerts === true,
+      // errorWebhook is intentionally omitted: alert URLs often embed auth tokens.
       enabled: workflow.enabled !== false,
       steps: readSteps(runtime.store, name),
     });

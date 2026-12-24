@@ -281,7 +281,7 @@ function renderTopbar() {
   topbar.innerHTML = `
     <div class="fkb-topbar">
       <div class="fkb-top-left">
-        <a class="fkb-crumb" href="#/" data-testid="builder-crumb">← ${h(t("builder.back"))}</a>
+        <a class="fkb-crumb" href="#/workflows" data-testid="builder-crumb">← ${h(t("builder.back"))}</a>
         <span class="fkb-crumb-sep">/</span>
         <h1 class="fkb-wf-name" title="${h(wf.displayName ? `${wf.displayName} (${wf.name})` : wf.name)}">${h(wf.displayName || wf.name)}</h1>
         <button type="button" class="fkb-switch ${enabled ? "is-on" : ""}" data-testid="toggle-enabled" role="switch" aria-checked="${enabled}" title="${h(

@@ -16,6 +16,84 @@ function ensureDrawerOpen(tab) {
   renderDrawer();
 }
 
+function hasWebhookTrigger() {
+  return (builder.ui?.workflow?.triggers || []).some((trigger) => trigger.type === "webhook");
+}
+
+function webhookSimDraft() {
+  if (!builder.ui) return { method: "POST", headers: "{}", query: "{}", body: "{}" };
+  if (!builder.ui.webhookSimDraft) {
+    const trigger = (builder.ui.workflow?.triggers || []).find((entry) => entry.type === "webhook");
+    const method =
+      trigger?.method && String(trigger.method).toUpperCase() !== "ANY"
+        ? String(trigger.method).toUpperCase()
+        : "POST";
+    builder.ui.webhookSimDraft = {
+      method,
+      headers: "{}",
+      query: "{}",
+      body: getSavedPayloadRaw(workflowName()),
+    };
+  }
+  return builder.ui.webhookSimDraft;
+}
+
+function parseJsonObjectField(raw, fieldLabel) {
+  const text = String(raw ?? "").trim();
+  if (!text) return {};
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    throw new Error(t("builder.webhookInvalidJson", { field: fieldLabel }));
+  }
+  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+    throw new Error(t("builder.webhookInvalidJson", { field: fieldLabel }));
+  }
+  return parsed;
+}
+
+function parseJsonBodyField(raw) {
+  const text = String(raw ?? "").trim();
+  if (!text) return null;
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new Error(t("builder.webhookInvalidJson", { field: t("builder.webhookBody") }));
+  }
+}
+
+async function sendWebhookSimulation() {
+  if (!builder.ui?.workflow) return;
+  const ui = builder.ui;
+  const wfName = ui.workflow.name;
+  const draft = webhookSimDraft();
+  let payload;
+  try {
+    payload = {
+      method: draft.method || "POST",
+      headers: parseJsonObjectField(draft.headers, t("builder.webhookHeaders")),
+      query: parseJsonObjectField(draft.query, t("builder.webhookQuery")),
+      body: parseJsonBodyField(draft.body),
+    };
+  } catch (err) {
+    ui.webhookSim = { running: false, result: null, error: err?.message || String(err) };
+    renderDrawer();
+    return;
+  }
+  ui.webhookSim = { running: true, result: null, error: null };
+  renderDrawer();
+  try {
+    const result = await api(`/api/workflows/${encodeURIComponent(wfName)}/test-webhook`, "POST", payload);
+    if (!isCurrentUi(ui, wfName)) return;
+    ui.webhookSim = { running: false, result, error: null };
+  } catch (err) {
+    if (!isCurrentUi(ui, wfName)) return;
+    ui.webhookSim = { running: false, result: null, error: err?.message || String(err) };
+  }
+  renderDrawer();
+}
+
 async function loadWorkflowHistory() {
   const ui = builder.ui;
   const wfName = ui?.workflow?.name;
@@ -42,7 +120,9 @@ function renderDrawer() {
   const previousBody = $(".fkb-drawer-body", slot);
   const scrollTop = previousBody?.scrollTop ?? 0;
   const open = builder.ui.drawerOpen;
-  const tab = builder.ui.drawerTab || "test";
+  const hasWebhook = hasWebhookTrigger();
+  let tab = builder.ui.drawerTab || "test";
+  if (tab === "webhook" && !hasWebhook) tab = "test";
   const run = builder.ui.run;
   const test = builder.ui.stepTest;
   const testTone = test?.running ? "blue" : STATUS_TONE[test?.status] || "gray";
@@ -68,6 +148,13 @@ function renderDrawer() {
         <button type="button" class="fkb-drawer-tab ${tab === "payload" ? "active" : ""}" data-drawer-tab="payload" data-testid="drawer-tab-payload">
           { } ${h(t("builder.testData"))}
         </button>
+        ${
+          hasWebhook
+            ? `<button type="button" class="fkb-drawer-tab ${tab === "webhook" ? "active" : ""}" data-drawer-tab="webhook" data-testid="drawer-tab-webhook">
+                ⇄ ${h(t("builder.drawerWebhook"))}
+              </button>`
+            : ""
+        }
         <span class="fkb-drawer-bar-summary">
           ${
             test?.running
@@ -96,6 +183,13 @@ function renderDrawer() {
         <div class="fkb-drawer-panel ${tab === "payload" ? "active" : ""}" data-drawer-panel="payload" data-testid="drawer-panel-payload">
           ${drawerPayloadHtml()}
         </div>
+        ${
+          hasWebhook
+            ? `<div class="fkb-drawer-panel ${tab === "webhook" ? "active" : ""}" data-drawer-panel="webhook" data-testid="drawer-panel-webhook">
+                ${drawerWebhookHtml()}
+              </div>`
+            : ""
+        }
       </div>
     </section>`;
 
@@ -127,6 +221,7 @@ function renderDrawer() {
 
   bindDrawerPayload();
   bindDrawerCopy();
+  bindDrawerWebhook();
 
   // Resizer
   const resizer = $(".fkb-drawer-resizer", slot);
@@ -303,6 +398,131 @@ function drawerHistoryHtml() {
         )
         .join("")}
     </div>`;
+}
+
+function drawerWebhookHtml() {
+  const draft = webhookSimDraft();
+  const sim = builder.ui?.webhookSim || null;
+  const methods = ["POST", "GET", "PUT", "PATCH", "DELETE"];
+  if (draft.method && !methods.includes(draft.method)) methods.unshift(draft.method);
+  const response = sim?.result?.response ?? null;
+  let resultHtml = "";
+  if (sim?.running) {
+    resultHtml = `<div class="fkb-drawer-empty">${h(t("builder.webhookSending"))}</div>`;
+  } else if (sim?.error) {
+    resultHtml = `<div class="fkb-test-error" data-testid="webhook-sim-error">${h(sim.error)}</div>`;
+  } else if (sim?.result) {
+    const result = sim.result;
+    const steps = Array.isArray(result.steps) ? result.steps : [];
+    const logs = Array.isArray(result.logs) ? result.logs : [];
+    const headers = response?.headers && typeof response.headers === "object" ? response.headers : {};
+    let bodyText = "";
+    if (response) {
+      if (typeof response.body === "string") bodyText = response.body;
+      else bodyText = formatJson(response.body ?? null);
+    }
+    resultHtml = `
+      <div class="fkb-run-head">
+        ${statusPill(result.status || "queued", { duration: result.durationMs })}
+        ${result.runId ? `<span class="fkb-run-id" data-testid="webhook-sim-run-id">${h(result.runId)}</span>` : ""}
+        <span class="fkb-spacer"></span>
+        ${result.runId ? `<a class="fkb-btn xs" href="#/runs/${encodeURIComponent(result.runId)}">${h(t("builder.openFullRun"))} ↗</a>` : ""}
+      </div>
+      ${result.error ? `<div class="fkb-test-error">${h(result.error)}</div>` : ""}
+      <div class="fkb-test-grid">
+        <div class="fkb-data-card">
+          <div class="fkb-data-card-head"><span>${h(t("builder.webhookResponse"))}</span><span class="fkb-spacer"></span>
+            <span class="badge ${response ? "green" : "gray"}" data-testid="webhook-sim-response-status">${response ? h(String(response.status ?? 200)) : "—"}</span>
+          </div>
+          ${
+            response
+              ? `<div class="fkb-webhook-resp">
+                  <div class="fkb-webhook-resp-label">${h(t("builder.webhookResponseHeaders"))}</div>
+                  <pre class="fkb-json" data-testid="webhook-sim-response-headers">${h(formatJson(headers))}</pre>
+                  <div class="fkb-webhook-resp-label">${h(t("builder.webhookResponseBody"))}</div>
+                  <pre class="fkb-json" data-testid="webhook-sim-response-body">${h(bodyText)}</pre>
+                </div>`
+              : `<div class="fkb-log-empty">${h(t("builder.webhookNoResponse"))}</div>`
+          }
+        </div>
+        <div class="fkb-data-card">
+          <div class="fkb-data-card-head"><span>${h(t("builder.webhookSteps"))}</span><span class="fkb-spacer"></span><span>${steps.length}</span></div>
+          <pre class="fkb-json" data-testid="webhook-sim-steps">${h(
+            formatJson(
+              steps.map((entry) => ({
+                step: entry.step,
+                status: entry.status,
+                durationMs: entry.duration_ms ?? entry.durationMs ?? null,
+                data: entry.data ?? null,
+                error: entry.error ?? null,
+              }))
+            )
+          )}</pre>
+        </div>
+        <div class="fkb-data-card fkb-webhook-logs">
+          <div class="fkb-data-card-head"><span>${h(t("builder.webhookLogs"))}</span><span class="fkb-spacer"></span><span>${logs.length}</span></div>
+          <div data-testid="webhook-sim-logs">${logsHtml(logs)}</div>
+        </div>
+      </div>`;
+  }
+  return `
+    <div class="fkb-webhook-sim" data-testid="webhook-sim">
+      <div class="fkb-payload-toolbar">
+        <span class="fkb-hint">${h(t("builder.webhookSimHint"))}</span>
+        <span class="fkb-spacer"></span>
+        <button type="button" class="fkb-btn primary sm" data-testid="webhook-sim-send" ${
+          sim?.running ? "disabled" : ""
+        }>${h(sim?.running ? t("builder.webhookSending") : t("builder.webhookSend"))}</button>
+      </div>
+      <div class="fkb-webhook-sim-form">
+        <div class="fkb-field"><label>${h(t("builder.webhookMethod"))}</label>
+          <select class="fkb-select fkb-input" data-webhook-sim-field="method" data-testid="webhook-sim-method">
+            ${methods
+              .map(
+                (method) =>
+                  `<option value="${method}" ${draft.method === method ? "selected" : ""}>${method}</option>`
+              )
+              .join("")}
+          </select></div>
+        <div class="fkb-field"><label>${h(t("builder.webhookHeaders"))}</label>
+          <textarea class="fkb-input fkb-textarea" data-webhook-sim-field="headers" data-testid="webhook-sim-headers" spellcheck="false" wrap="off">${h(
+            draft.headers
+          )}</textarea></div>
+        <div class="fkb-field"><label>${h(t("builder.webhookQuery"))}</label>
+          <textarea class="fkb-input fkb-textarea" data-webhook-sim-field="query" data-testid="webhook-sim-query" spellcheck="false" wrap="off">${h(
+            draft.query
+          )}</textarea></div>
+        <div class="fkb-field fkb-webhook-body"><label>${h(t("builder.webhookBody"))}</label>
+          <textarea class="fkb-input fkb-textarea" data-webhook-sim-field="body" data-testid="webhook-sim-body" spellcheck="false" wrap="off">${h(
+            draft.body
+          )}</textarea></div>
+      </div>
+      <div class="fkb-webhook-sim-result">${resultHtml}</div>
+    </div>`;
+}
+
+function bindDrawerWebhook() {
+  const root = $("[data-testid='webhook-sim']");
+  if (!root || !builder.ui) return;
+  const draft = webhookSimDraft();
+  root.querySelectorAll("[data-webhook-sim-field]").forEach((field) => {
+    const key = field.dataset.webhookSimField;
+    const update = () => {
+      if (!builder.ui) return;
+      const current = webhookSimDraft();
+      current[key] = field.value;
+    };
+    field.addEventListener("input", update);
+    field.addEventListener("change", update);
+  });
+  root.querySelector("[data-testid='webhook-sim-send']")?.addEventListener("click", () => {
+    if (!builder.ui) return;
+    root.querySelectorAll("[data-webhook-sim-field]").forEach((field) => {
+      const current = webhookSimDraft();
+      current[field.dataset.webhookSimField] = field.value;
+    });
+    void sendWebhookSimulation();
+  });
 }
 
 function drawerPayloadHtml() {

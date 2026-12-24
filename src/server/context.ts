@@ -1,7 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { basename, join } from "node:path";
-import type { Event, Trigger, Workflow, WorkflowStepKind } from "../sdk/types.ts";
+import type { Event, PollFormat, Trigger, Workflow, WorkflowStepKind } from "../sdk/types.ts";
 import { normalizeLanguage } from "../runtime/code/index.ts";
 import { dispatch, queueSnapshot, type DispatchResult } from "../runtime/dispatch.ts";
 import { createEmitter } from "../runtime/emit.ts";
@@ -52,6 +52,9 @@ export interface WorkflowView {
   timeoutMs: number;
   retries: number;
   syncResponse: boolean;
+  muteAlerts: boolean;
+  errorWebhook: string | null;
+  health7d: { runs: number; failures: number };
   queue: ReturnType<typeof queueSnapshot>;
   lastRun: ReturnType<Store["listRuns"]>[number] | null;
   editable: boolean;
@@ -209,6 +212,12 @@ export function createServerContext(options: {
       timeoutMs: workflow.timeoutMs ?? 60_000,
       retries: workflow.retries ?? 0,
       syncResponse: Boolean(workflow.syncResponse),
+      muteAlerts: workflow.muteAlerts === true,
+      errorWebhook: workflow.errorWebhook ?? null,
+      health7d: (() => {
+        const health = store.workflowHealth(workflow.name, 7);
+        return { runs: health.runs, failures: health.failures };
+      })(),
       queue: queueSnapshot(workflow),
       lastRun: store.listRuns(workflow.name, 1)[0] ?? null,
       editable: declarative,
@@ -280,6 +289,8 @@ export function createServerContext(options: {
         workflow.concurrency = meta.concurrency ?? undefined;
         workflow.maxQueue = meta.maxQueue ?? undefined;
         workflow.syncResponse = meta.syncResponse ?? undefined;
+        workflow.muteAlerts = meta.muteAlerts === true;
+        workflow.errorWebhook = meta.errorWebhook ?? undefined;
         workflow.enabled = meta.enabled;
       }
       applySteps(workflow, readSteps(options.runtime.store, workflow.name));
@@ -382,6 +393,13 @@ export function validateTriggers(input: unknown): Trigger[] {
         if (!Number.isFinite(interval) || interval < 10) {
           throw new Error("poll interval must be at least 10 seconds");
         }
+        let format: PollFormat | undefined;
+        if (value.format !== undefined && value.format !== null && value.format !== "") {
+          if (value.format !== "json" && value.format !== "rss" && value.format !== "text") {
+            throw new Error("poll format must be json, rss or text");
+          }
+          format = value.format;
+        }
         trigger = {
           type: "poll",
           url: value.url,
@@ -395,6 +413,7 @@ export function validateTriggers(input: unknown): Trigger[] {
               : undefined,
           body: value.body,
           name: typeof value.name === "string" ? value.name : undefined,
+          format,
         };
         break;
       }
@@ -462,6 +481,16 @@ export function optionalNumber(value: unknown, field: string): number | null | u
   const number = Number(value);
   if (!Number.isFinite(number) || number < 0) throw new Error(`${field} must be a positive number`);
   return number;
+}
+
+export function optionalErrorWebhook(value: unknown): string | null | undefined {
+  if (value === undefined) return undefined;
+  if (value === null) return null;
+  if (typeof value !== "string") throw new Error("errorWebhook must be a string or null");
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+  if (!/^https?:\/\//i.test(trimmed)) throw new Error("errorWebhook must be an http(s) URL");
+  return trimmed;
 }
 
 export function stepInput(body: Record<string, unknown>): {

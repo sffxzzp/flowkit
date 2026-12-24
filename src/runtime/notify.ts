@@ -35,11 +35,12 @@ export async function notifyFailure(
   event: Event,
   result: RunResult
 ): Promise<void> {
+  if (workflow.muteAlerts) return;
   const streak = failureStreak(store, workflow.name) + 1;
   store.setSetting(streakKey(workflow.name), String(streak));
   if (streak < alertThreshold(store)) return;
 
-  const url = store.getSetting("error_webhook");
+  const url = workflow.errorWebhook?.trim() || store.getSetting("error_webhook")?.trim();
   if (!url) return;
   const payload = {
     runId: result.id,
