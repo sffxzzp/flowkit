@@ -18,7 +18,6 @@ CREATE TABLE IF NOT EXISTS runs (
 );
 CREATE INDEX IF NOT EXISTS runs_by_workflow ON runs (workflow, started_at DESC);
 CREATE INDEX IF NOT EXISTS runs_by_status ON runs (status, started_at DESC);
-CREATE INDEX IF NOT EXISTS runs_by_parent ON runs (parent_run_id);
 
 CREATE TABLE IF NOT EXISTS run_logs (
   id INTEGER PRIMARY KEY AUTOINCREMENT,

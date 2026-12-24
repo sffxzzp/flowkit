@@ -4,12 +4,14 @@ import { createServer, type IncomingMessage } from "node:http";
 import type { Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, test } from "bun:test";
 import { withLock } from "../src/runtime/code/util.ts";
 import { newEventId } from "../src/runtime/dispatch.ts";
 import { execute } from "../src/runtime/runner.ts";
 import { loadRuntimeWorkflows, openRuntime, type Runtime } from "../src/runtime/runtime.ts";
 import { startScheduler } from "../src/runtime/scheduler.ts";
+import { Store } from "../src/runtime/store.ts";
 import type { Event, Workflow } from "../src/sdk/types.ts";
 import { startApp } from "../src/server/app.ts";
 import { AuthRateLimiter, clientIp, trustProxyFromEnv } from "../src/server/auth.ts";
@@ -557,3 +559,74 @@ test("emitted child runs link both ways through parentRun and childRuns", async 
     await call("/api/workflows/chain-child", { method: "DELETE" });
   }
 });
+
+test("migrates pre-existing SQLite database lacking parent_run_id and newer columns", () => {
+  const legacyDir = mkdtempSync(join(tmpdir(), "flowkit-legacy-db-"));
+  const dbFile = join(legacyDir, "flowkit.db");
+  try {
+    const raw = new Database(dbFile);
+    raw.exec(`
+      CREATE TABLE runs (
+        id TEXT PRIMARY KEY,
+        workflow TEXT NOT NULL,
+        trigger TEXT NOT NULL,
+        status TEXT NOT NULL,
+        started_at TEXT NOT NULL,
+        finished_at TEXT,
+        duration_ms INTEGER,
+        event TEXT,
+        error TEXT
+      );
+      CREATE TABLE workflows (
+        workflow TEXT PRIMARY KEY,
+        description TEXT,
+        triggers TEXT NOT NULL DEFAULT '[{"type":"manual"}]',
+        timeout_ms INTEGER,
+        concurrency INTEGER,
+        max_queue INTEGER,
+        sync_response INTEGER,
+        deployed_version INTEGER,
+        source TEXT,
+        created_at TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+      CREATE TABLE kv (
+        namespace TEXT NOT NULL,
+        key TEXT NOT NULL,
+        value TEXT NOT NULL,
+        updated_at TEXT NOT NULL,
+        PRIMARY KEY (namespace, key)
+      );
+    `);
+    raw.close();
+
+    const migrated = new Store(dbFile);
+    try {
+      const runCols = migrated.db
+        .query<{ name: string }, []>("PRAGMA table_info(runs)")
+        .all()
+        .map((c) => c.name);
+      assert.ok(runCols.includes("parent_run_id"));
+      assert.ok(runCols.includes("attempts"));
+
+      const indexes = migrated.db
+        .query<{ name: string }, []>("SELECT name FROM sqlite_master WHERE type = 'index'")
+        .all()
+        .map((i) => i.name);
+      assert.ok(indexes.includes("runs_by_parent"));
+
+      const wfCols = migrated.db
+        .query<{ name: string }, []>("PRAGMA table_info(workflows)")
+        .all()
+        .map((c) => c.name);
+      assert.ok(wfCols.includes("mute_alerts"));
+      assert.ok(wfCols.includes("error_webhook"));
+      assert.ok(wfCols.includes("retries"));
+    } finally {
+      migrated.close();
+    }
+  } finally {
+    rmSync(legacyDir, { recursive: true, force: true });
+  }
+});
+
