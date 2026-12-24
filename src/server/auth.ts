@@ -79,16 +79,36 @@ export function isAuthorized(req: IncomingMessage, expected: string | undefined)
  * Mutating requests authenticated by a cookie must come from this origin.
  * Bearer tokens are not sent by browsers, so they are exempt.
  */
+function normalizeHost(raw: string, protocol = "http:"): string {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return "";
+  try {
+    return new URL(`${protocol}//${trimmed}`).host;
+  } catch {
+    return trimmed;
+  }
+}
+
 export function isSameOrigin(req: IncomingMessage): boolean {
   const origin = req.headers.origin;
   if (typeof origin !== "string" || !origin) return true;
-  const host = req.headers.host;
-  if (typeof host !== "string" || !host) return false;
+  let originUrl: URL;
   try {
-    return new URL(origin).host === host;
+    originUrl = new URL(origin);
   } catch {
     return false;
   }
+  const originHost = originUrl.host.toLowerCase();
+  const candidates: string[] = [];
+  if (typeof req.headers.host === "string" && req.headers.host) {
+    candidates.push(normalizeHost(req.headers.host, originUrl.protocol));
+  }
+  if (trustProxyFromEnv()) {
+    const fwdHost = headerValue(req, "x-forwarded-host").split(",")[0]?.trim();
+    if (fwdHost) candidates.push(normalizeHost(fwdHost, originUrl.protocol));
+  }
+  if (candidates.length === 0) return false;
+  return candidates.includes(originHost);
 }
 
 export function isCookieAuth(req: IncomingMessage, expected: string | undefined): boolean {

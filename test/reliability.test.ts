@@ -14,7 +14,7 @@ import { startScheduler } from "../src/runtime/scheduler.ts";
 import { Store } from "../src/runtime/store.ts";
 import type { Event, Workflow } from "../src/sdk/types.ts";
 import { startApp } from "../src/server/app.ts";
-import { AuthRateLimiter, clientIp, trustProxyFromEnv } from "../src/server/auth.ts";
+import { AuthRateLimiter, clientIp, isSameOrigin, trustProxyFromEnv } from "../src/server/auth.ts";
 
 const sleep = (ms: number) => new Promise((resolveSleep) => setTimeout(resolveSleep, ms));
 
@@ -629,4 +629,32 @@ test("migrates pre-existing SQLite database lacking parent_run_id and newer colu
     rmSync(legacyDir, { recursive: true, force: true });
   }
 });
+
+test("uses same-origin Referrer-Policy and normalizes Host/X-Forwarded-Host in isSameOrigin", async () => {
+  const res = await fetch(`${base}/api/health`);
+  assert.equal(res.headers.get("referrer-policy"), "same-origin");
+
+  const makeReq = (headers: Record<string, string>) => ({ headers }) as unknown as IncomingMessage;
+  assert.equal(isSameOrigin(makeReq({ origin: "https://Flowkit.Example.com", host: "flowkit.example.com:443" })), true);
+  assert.equal(isSameOrigin(makeReq({ origin: "https://evil.example.com", host: "flowkit.example.com" })), false);
+  assert.equal(isSameOrigin(makeReq({ origin: "null", host: "flowkit.example.com" })), false);
+
+  const prevTrust = process.env.FLOWKIT_TRUST_PROXY;
+  try {
+    process.env.FLOWKIT_TRUST_PROXY = "0";
+    assert.equal(
+      isSameOrigin(makeReq({ origin: "https://flowkit.example.com", host: "flowkit:3000", "x-forwarded-host": "flowkit.example.com" })),
+      false
+    );
+    process.env.FLOWKIT_TRUST_PROXY = "1";
+    assert.equal(
+      isSameOrigin(makeReq({ origin: "https://flowkit.example.com", host: "flowkit:3000", "x-forwarded-host": "flowkit.example.com" })),
+      true
+    );
+  } finally {
+    if (prevTrust === undefined) delete process.env.FLOWKIT_TRUST_PROXY;
+    else process.env.FLOWKIT_TRUST_PROXY = prevTrust;
+  }
+});
+
 

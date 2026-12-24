@@ -135,7 +135,7 @@ export function startApp(options: AppOptions): {
   async function handle(req: IncomingMessage, res: ServerResponse): Promise<void> {
     res.setHeader("x-content-type-options", "nosniff");
     res.setHeader("x-frame-options", "DENY");
-    res.setHeader("referrer-policy", "no-referrer");
+    res.setHeader("referrer-policy", "same-origin");
     const url = new URL(req.url ?? "/", `http://${req.headers.host ?? "localhost"}`);
     const path = url.pathname.replace(/\/{2,}/g, "/");
     const method = (req.method ?? "GET").toUpperCase();
