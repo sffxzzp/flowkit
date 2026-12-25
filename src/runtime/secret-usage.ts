@@ -11,14 +11,19 @@ const SECRET_PATTERNS: RegExp[] = [
   /\{\{\s*secrets\.([A-Za-z_][A-Za-z0-9_]*)\s*\}\}/g,
   /\$\??\.secret\(\s*["'`]([A-Za-z_][A-Za-z0-9_]*)["'`]/g,
   /\bpd\.secret\(\s*["'`]([A-Za-z_][A-Za-z0-9_]*)["'`]/g,
-  /\bprocess\.env\.([A-Za-z_][A-Za-z0-9_]*)/g,
-  /\bprocess\.env\[\s*["'`]([A-Za-z_][A-Za-z0-9_]*)["'`]\s*\]/g,
-  /\bos\.environ\[\s*["']([A-Za-z_][A-Za-z0-9_]*)["']\s*\]/g,
-  /\bos\.environ\.get\(\s*["']([A-Za-z_][A-Za-z0-9_]*)["']/g,
-  /\bos\.getenv\(\s*["']([A-Za-z_][A-Za-z0-9_]*)["']/g,
+  /\b(?:process|Bun)\.env\.([A-Za-z_][A-Za-z0-9_]*)/g,
+  /\b(?:process|Bun)\.env\[\s*["'`]([A-Za-z_][A-Za-z0-9_]*)["'`]\s*\]/g,
+  /\b(?:os\.)?environ\[\s*["']([A-Za-z_][A-Za-z0-9_]*)["']\s*\]/g,
+  /\b(?:os\.)?environ\.(?:get|pop|setdefault)\(\s*["']([A-Za-z_][A-Za-z0-9_]*)["']/g,
+  /\b(?:os\.)?getenv\(\s*["']([A-Za-z_][A-Za-z0-9_]*)["']/g,
+  /["']([A-Za-z_][A-Za-z0-9_]*)["']\s+in\s+(?:os\.)?environ\b/g,
+  /\bos\.(?:Getenv|LookupEnv)\(\s*["`]([A-Za-z_][A-Za-z0-9_]*)["`]/g,
 ];
 
-function keysIn(text: string): string[] {
+const DESTRUCTURE_ENV = /\{\s*([^}]+)\s*\}\s*=\s*(?:process|Bun)\.env\b/g;
+const BASH_VAR = /\$\{?([A-Za-z_][A-Za-z0-9_]*)\b/g;
+
+function keysIn(text: string, language?: string): string[] {
   const found = new Set<string>();
   for (const pattern of SECRET_PATTERNS) {
     pattern.lastIndex = 0;
@@ -28,12 +33,32 @@ function keysIn(text: string): string[] {
       match = pattern.exec(text);
     }
   }
+  DESTRUCTURE_ENV.lastIndex = 0;
+  let destructMatch = DESTRUCTURE_ENV.exec(text);
+  while (destructMatch) {
+    for (const part of destructMatch[1].split(",")) {
+      const key = /^\s*([A-Za-z_][A-Za-z0-9_]*)/.exec(part)?.[1];
+      if (key) found.add(key);
+    }
+    destructMatch = DESTRUCTURE_ENV.exec(text);
+  }
+  if (language === "bash") {
+    BASH_VAR.lastIndex = 0;
+    let bashMatch = BASH_VAR.exec(text);
+    while (bashMatch) {
+      if (bashMatch[1] && bashMatch[1] !== "PIPEDREAM_STEPS" && bashMatch[1] !== "PIPEDREAM_EXPORTS") {
+        found.add(bashMatch[1]);
+      }
+      bashMatch = BASH_VAR.exec(text);
+    }
+  }
   return [...found];
 }
 
 /**
  * Static scan of declarative workflows for secret references: step code,
- * step env values and webhook trigger secret names. Never reads secret values.
+ * step conditions, step env values and webhook trigger secret names.
+ * Never reads secret values.
  */
 export function collectSecretUsage(runtime: Runtime): Record<string, SecretUsage[]> {
   const usage: Record<string, SecretUsage[]> = {};
@@ -50,7 +75,10 @@ export function collectSecretUsage(runtime: Runtime): Record<string, SecretUsage
       set.add(stepName);
     };
     for (const step of steps) {
-      for (const key of keysIn(step.code ?? "")) add(key, step.name);
+      for (const key of keysIn(step.code ?? "", step.language)) add(key, step.name);
+      if (step.condition) {
+        for (const key of keysIn(step.condition)) add(key, step.name);
+      }
       for (const value of Object.values(step.env ?? {})) {
         for (const key of keysIn(String(value))) add(key, step.name);
       }

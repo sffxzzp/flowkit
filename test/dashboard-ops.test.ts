@@ -593,11 +593,19 @@ test("GET /api/secrets/usage statically detects secret references without return
         name: "pythonStep",
         language: "python",
         code: `import os
+from os import environ, getenv
 a = os.environ["PY_BRACKET"]
 b = os.environ.get("PY_ENV_GET")
 c = os.getenv("PY_GETENV")
-print(a, b, c)
+d = environ.get("PY_BARE_ENV_GET")
+e = getenv("PY_BARE_GETENV")
+print(a, b, c, d, e)
 `,
+      },
+      {
+        name: "bashStep",
+        language: "bash",
+        code: 'echo "$BASH_SEC" "${BASH_BRACE_SEC:-fallback}"',
       },
     ],
   });
@@ -620,6 +628,18 @@ print(a, b, c)
   ]);
   assert.deepEqual(usage.PY_GETENV, [
     { workflow: "usage-probe", displayName: "Usage Probe", steps: ["pythonStep"] },
+  ]);
+  assert.deepEqual(usage.PY_BARE_ENV_GET, [
+    { workflow: "usage-probe", displayName: "Usage Probe", steps: ["pythonStep"] },
+  ]);
+  assert.deepEqual(usage.PY_BARE_GETENV, [
+    { workflow: "usage-probe", displayName: "Usage Probe", steps: ["pythonStep"] },
+  ]);
+  assert.deepEqual(usage.BASH_SEC, [
+    { workflow: "usage-probe", displayName: "Usage Probe", steps: ["bashStep"] },
+  ]);
+  assert.deepEqual(usage.BASH_BRACE_SEC, [
+    { workflow: "usage-probe", displayName: "Usage Probe", steps: ["bashStep"] },
   ]);
   assert.deepEqual(usage.TRIG_SEC, [
     { workflow: "usage-probe", displayName: "Usage Probe", steps: ["trigger"] },
