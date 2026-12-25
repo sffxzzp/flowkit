@@ -118,6 +118,11 @@ export class EventRepo {
     return row ? toStoredEvent(row) : undefined;
   }
 
+  deleteEvent(id: string): boolean {
+    const result = this.db.query("DELETE FROM events WHERE id = ?").run(id);
+    return Number(result.changes) > 0;
+  }
+
   getIdempotentRun(workflow: string, key: string): string | undefined {
     const row = this.db
       .query<{ run_id: string }, [string, string]>(

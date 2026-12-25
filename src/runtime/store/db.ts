@@ -373,6 +373,27 @@ export class StoreDb {
     }
   }
 
+  vacuum(): { beforeBytes: number; afterBytes: number; savedBytes: number } {
+    const beforeBytes = this.dbSizeBytes();
+    try {
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    } catch {
+      // ignore if not in WAL mode
+    }
+    this.db.exec("VACUUM;");
+    try {
+      this.db.exec("PRAGMA wal_checkpoint(TRUNCATE);");
+    } catch {
+      // ignore if not in WAL mode
+    }
+    const afterBytes = this.dbSizeBytes();
+    return {
+      beforeBytes,
+      afterBytes,
+      savedBytes: Math.max(0, beforeBytes - afterBytes),
+    };
+  }
+
   close(): void {
     this.db.close();
   }

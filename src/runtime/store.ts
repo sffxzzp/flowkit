@@ -74,6 +74,10 @@ export class Store {
     return this.core.dbSizeBytes();
   }
 
+  vacuum(): { beforeBytes: number; afterBytes: number; savedBytes: number } {
+    return this.core.vacuum();
+  }
+
   transaction<T>(fn: () => T): T {
     return this.core.transaction(fn);
   }
@@ -194,6 +198,10 @@ export class Store {
 
   dismissRun(id: string): boolean {
     return this.runs.dismissRun(id);
+  }
+
+  deleteRun(id: string): boolean {
+    return this.runs.deleteRun(id);
   }
 
   listUnfinishedRuns(): RunRecord[] {
@@ -384,6 +392,10 @@ export class Store {
 
   getEvent(id: string): StoredEvent | undefined {
     return this.events.getEvent(id);
+  }
+
+  deleteEvent(id: string): boolean {
+    return this.events.deleteEvent(id);
   }
 
   /* --------------------------------------------------------------------- kv */

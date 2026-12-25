@@ -58,7 +58,7 @@ function buildRunsQuery() {
 
 function runRowsHtml(runs) {
   if (!runs.length) {
-    return `<tr><td colspan="6" class="empty">${h(state.runs.q || state.runs.status || state.runs.workflow ? t("runs.noMatch") : t("runs.empty"))}</td></tr>`;
+    return `<tr><td colspan="7" class="empty">${h(state.runs.q || state.runs.status || state.runs.workflow ? t("runs.noMatch") : t("runs.empty"))}</td></tr>`;
   }
   return runs
     .map(
@@ -73,6 +73,9 @@ function runRowsHtml(runs) {
       <td data-label="${h(t("runs.colStarted"))}">${h(fmtTime(run.started_at))}</td>
       <td data-label="${h(t("runs.colDuration"))}">${h(fmtDuration(run.duration_ms))}</td>
       <td data-label="${h(t("runs.colError"))}"><span class="muted-sm">${h(run.error || "")}</span></td>
+      <td class="actions-cell" style="text-align:right;white-space:nowrap">
+        <button type="button" class="btn xs ghost danger" data-delete-run="${h(run.id)}" data-testid="delete-run" ${run.status === "running" ? "disabled" : ""}>${h(t("common.delete"))}</button>
+      </td>
     </tr>`
     )
     .join("");
@@ -105,8 +108,30 @@ function bindRunRows() {
   if (!tbody) return;
   tbody.querySelectorAll("[data-run]").forEach((row) => {
     row.addEventListener("click", (event) => {
-      if (event.target.closest("a")) return;
+      if (event.target.closest("a, button")) return;
       location.hash = "#/runs/" + encodeURIComponent(row.dataset.run);
+    });
+  });
+  tbody.querySelectorAll("[data-delete-run]").forEach((button) => {
+    button.addEventListener("click", async (event) => {
+      event.stopPropagation();
+      const id = button.dataset.deleteRun;
+      if (!id) return;
+      const ok = await confirmDialog(
+        t("runs.deleteTitle"),
+        t("runs.deleteMessage", { id: shortId(id) }),
+        t("common.delete")
+      );
+      if (!ok) return;
+      button.disabled = true;
+      try {
+        await api(`/api/runs/${encodeURIComponent(id)}`, "DELETE");
+        toast(t("runs.deleted"));
+        await renderRuns();
+      } catch (err) {
+        toast(err.message, "err");
+        button.disabled = false;
+      }
     });
   });
 }
@@ -143,6 +168,10 @@ export async function renderRuns(queryParams) {
 
   view.innerHTML = `
     <div class="section">
+      <div class="view-tabs" role="tablist">
+        <a class="filter-pill active" href="#/runs" role="tab" aria-selected="true" data-testid="runs-tab-runs">${h(t("runs.tabRuns"))}</a>
+        <a class="filter-pill" href="#/events" role="tab" aria-selected="false" data-testid="runs-tab-events">${h(t("runs.tabEvents"))}</a>
+      </div>
       <div class="card">
         <div class="card-head">
           <select id="runs-workflow" data-testid="runs-workflow-filter" aria-label="${h(t("runs.workflowFilter"))}">
@@ -176,6 +205,7 @@ export async function renderRuns(queryParams) {
               <th>${h(t("runs.colStarted"))}</th>
               <th>${h(t("runs.colDuration"))}</th>
               <th>${h(t("runs.colError"))}</th>
+              <th></th>
             </tr></thead>
             <tbody id="runs-body">${runRowsHtml(data.runs || [])}</tbody>
           </table>
@@ -310,10 +340,26 @@ export async function renderRun(id) {
     <div class="toolbar">
       ${run.status === "suspended" ? `<button type="button" class="btn" id="run-resume" data-testid="run-resume">${h(t("runs.resume"))}</button>` : ""}
       ${active ? `<button type="button" class="btn danger" id="run-cancel" data-testid="run-cancel">${h(t("runs.cancel"))}</button>` : `<button type="button" class="btn" id="run-replay" data-testid="run-replay">${h(t("runs.replay"))}</button>`}
+      ${run.status !== "running" ? `<button type="button" class="btn danger" id="run-delete" data-testid="run-delete">${h(t("common.delete"))}</button>` : ""}
       <button type="button" class="btn" id="run-refresh" data-testid="run-refresh">${h(t("common.refresh"))}</button>
     </div>`;
 
   document.getElementById("run-refresh")?.addEventListener("click", () => void renderRun(run.id));
+  document.getElementById("run-delete")?.addEventListener("click", async () => {
+    const ok = await confirmDialog(
+      t("runs.deleteTitle"),
+      t("runs.deleteMessage", { id: shortId(run.id) }),
+      t("common.delete")
+    );
+    if (!ok) return;
+    try {
+      await api(`/api/runs/${encodeURIComponent(run.id)}`, "DELETE");
+      toast(t("runs.deleted"));
+      location.hash = "#/runs";
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
   document.getElementById("run-cancel")?.addEventListener("click", async () => {
     const ok = await confirmDialog(
       t("runs.cancelTitle"),

@@ -657,4 +657,56 @@ test("uses same-origin Referrer-Policy and normalizes Host/X-Forwarded-Host in i
   }
 });
 
+test("supports deleting individual runs and events and vacuuming the database", async () => {
+  const created = await call("/api/workflows/import", {
+    method: "POST",
+    body: JSON.stringify({
+      name: "del-test",
+      triggers: [{ type: "manual" }],
+      steps: [
+        {
+          name: "ok",
+          language: "node",
+          code: 'export default defineComponent({ async run() { return { ok: true }; } });',
+        },
+      ],
+    }),
+  });
+  assert.equal(created.status, 200, created.raw);
+  try {
+    const queued = await call("/api/workflows/del-test/run", { method: "POST", body: "{}" });
+    assert.equal(queued.status, 202, queued.raw);
+    const runId = queued.body.runId as string;
+    const finished = await waitRun(runId);
+    assert.equal(finished.run.status, "succeeded");
+
+    const eventsBefore = await call("/api/events?workflow=del-test");
+    assert.equal(eventsBefore.status, 200);
+    assert.ok(eventsBefore.body.events.length >= 1);
+    const eventId = eventsBefore.body.events[0].id as string;
+
+    const delRun = await call(`/api/runs/${encodeURIComponent(runId)}`, { method: "DELETE" });
+    assert.equal(delRun.status, 200, delRun.raw);
+    assert.equal((await call(`/api/runs/${encodeURIComponent(runId)}`)).status, 404);
+
+    // Deleting a run leaves its event row intact (with runId cleared) until deleted separately.
+    const eventAfterRunDel = await call(`/api/events/${encodeURIComponent(eventId)}`);
+    assert.equal(eventAfterRunDel.status, 200);
+    assert.equal(eventAfterRunDel.body.runId, null);
+
+    const delEvent = await call(`/api/events/${encodeURIComponent(eventId)}`, { method: "DELETE" });
+    assert.equal(delEvent.status, 200, delEvent.raw);
+    assert.equal((await call(`/api/events/${encodeURIComponent(eventId)}`)).status, 404);
+
+    const vac = await call("/api/maintenance/vacuum", { method: "POST", body: "{}" });
+    assert.equal(vac.status, 200, vac.raw);
+    assert.equal(typeof vac.body.beforeBytes, "number");
+    assert.equal(typeof vac.body.afterBytes, "number");
+    assert.ok(vac.body.afterBytes > 0);
+  } finally {
+    await call("/api/workflows/del-test", { method: "DELETE" });
+  }
+});
+
+
 

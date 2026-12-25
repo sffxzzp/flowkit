@@ -87,6 +87,7 @@ export async function renderSettings() {
           </div>
           <div class="search-row">
             <button type="button" class="btn" id="set-prune" data-testid="prune-now">${h(t("settings.pruneNow"))}</button>
+            <button type="button" class="btn" id="set-vacuum" data-testid="vacuum-now">${h(t("settings.vacuumNow"))}</button>
             <span class="hint">${h(t("settings.pruneHint"))}</span>
           </div>
         </div>
@@ -231,6 +232,31 @@ export async function renderSettings() {
     } catch (err) {
       toast(err.message, "err");
       if (button) button.disabled = false;
+    }
+  });
+
+  document.getElementById("set-vacuum")?.addEventListener("click", async () => {
+    const button = document.getElementById("set-vacuum");
+    if (button) {
+      button.disabled = true;
+      button.textContent = t("settings.vacuumRunning");
+    }
+    try {
+      const result = await api("/api/maintenance/vacuum", "POST", {});
+      toast(
+        t("settings.vacuumDone", {
+          before: formatBytes(result?.beforeBytes ?? 0),
+          after: formatBytes(result?.afterBytes ?? 0),
+        }),
+        "ok"
+      );
+      await renderSettings();
+    } catch (err) {
+      toast(err.message, "err");
+      if (button) {
+        button.disabled = false;
+        button.textContent = t("settings.vacuumNow");
+      }
     }
   });
 }

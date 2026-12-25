@@ -29,6 +29,14 @@ export function registerEventRoutes(router: Router<RouteRequest>): void {
     sendJson(res, 200, event);
   });
 
+  router.delete("/api/events/{id}", /^\/api\/events\/([^/]+)$/, ({ res, ctx }, [id]) => {
+    if (!ctx.runtime.store.deleteEvent(id)) {
+      sendJson(res, 404, { error: "event not found" });
+      return;
+    }
+    sendJson(res, 200, { ok: true, id });
+  });
+
   router.post("/api/events/{id}/replay", /^\/api\/events\/([^/]+)\/replay$/, ({ res, ctx }, [id]) => {
     const stored = ctx.runtime.store.getEvent(id);
     if (!stored) {

@@ -1159,6 +1159,7 @@ dialog form { display: flex; flex-direction: column; max-height: calc(100vh - 42
     text-overflow: ellipsis;
   }
   .runs-table td:nth-child(6):has(.muted-sm:empty) { display: none; }
+  .runs-table td:nth-child(7) { order: 7; flex: 0 0 auto; margin-left: auto; }
 
   /* Events list */
   .events-table tbody tr {
@@ -1189,6 +1190,7 @@ dialog form { display: flex; flex-direction: column; max-height: calc(100vh - 42
     font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
   }
   .events-table td:nth-child(5) { order: 5; flex: 0 0 auto; margin-left: auto; font-size: 11.5px; }
+  .events-table td:nth-child(6) { order: 6; flex: 0 0 auto; margin-left: 4px; }
 
   /* Data Stores list */
   .stores-table tbody tr {
@@ -1363,6 +1365,7 @@ dialog form { display: flex; flex-direction: column; max-height: calc(100vh - 42
 .dash-bar.seg-exited { fill: #64748b; }
 .dash-bar.seg-failed { fill: #f43f5e; }
 .dash-bar.seg-cancelled { fill: #94a3b8; }
+.view-tabs { display: flex; align-items: center; gap: 6px; margin-bottom: 10px; flex-wrap: wrap; }
 .dash-trend { position: relative; padding: 12px 14px 10px; }
 .dash-trend-chart { display: flex; align-items: stretch; gap: 8px; }
 .dash-y-axis { display: flex; flex-direction: column; justify-content: space-between; height: 176px; flex: 0 0 auto; min-width: 22px; text-align: right; font-size: 11px; line-height: 1; font-family: var(--mono); color: var(--text-muted); padding: 2px 0; font-variant-numeric: tabular-nums; }

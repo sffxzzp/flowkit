@@ -204,6 +204,20 @@ export function registerRunRoutes(router: Router<RouteRequest>): void {
     sendJson(res, 200, { ok: true, id });
   });
 
+  router.delete("/api/runs/{id}", /^\/api\/runs\/([^/]+)$/, ({ res, ctx }, [id]) => {
+    const detail = ctx.runtime.store.getRun(id);
+    if (!detail) {
+      sendJson(res, 404, { error: "run not found" });
+      return;
+    }
+    if (detail.run.status === "running") {
+      sendJson(res, 409, { error: "cannot delete a running execution; cancel it first" });
+      return;
+    }
+    ctx.runtime.store.deleteRun(id);
+    sendJson(res, 200, { ok: true, id });
+  });
+
   router.post("/api/runs/{id}/replay", /^\/api\/runs\/([^/]+)\/replay$/, ({ res, ctx }, [id]) => {
     const detail = ctx.runtime.store.getRun(id);
     if (!detail) {

@@ -257,6 +257,10 @@ export function registerSystemRoutes(router: Router<RouteRequest>): void {
     sendJson(res, 200, { pruned: pruneRuntime(ctx.runtime) });
   });
 
+  router.post("/api/maintenance/vacuum", "/api/maintenance/vacuum", ({ res, ctx }) => {
+    sendJson(res, 200, ctx.runtime.store.vacuum());
+  });
+
   router.get("/api/backup", "/api/backup", ({ res, ctx }) => {
     const temp = join(dataDir(), `backup-${Date.now()}-${randomUUID().slice(0, 8)}.db`);
     let cleaned = false;

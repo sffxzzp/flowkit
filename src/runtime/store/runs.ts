@@ -414,6 +414,14 @@ export class RunRepo {
     return Number(result.changes) > 0;
   }
 
+  deleteRun(id: string): boolean {
+    return this.store.transaction(() => {
+      this.db.query("UPDATE events SET run_id = NULL WHERE run_id = ?").run(id);
+      const result = this.db.query("DELETE FROM runs WHERE id = ?").run(id);
+      return Number(result.changes) > 0;
+    });
+  }
+
   listUnfinishedRuns(): RunRecord[] {
     return this.db
       .query<RunRecord, []>("SELECT * FROM runs WHERE status = 'running' ORDER BY started_at")

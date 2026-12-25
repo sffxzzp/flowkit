@@ -260,7 +260,7 @@ export function download(filename, text, type) {
 
 export function setNav(hash) {
   const segment = String(hash || "").replace(/^#/, "").split("?")[0].split("/").filter(Boolean)[0] || "dashboard";
-  const section = segment === "" ? "dashboard" : segment;
+  const section = segment === "" ? "dashboard" : segment === "events" ? "runs" : segment;
   document.querySelectorAll(".nav-item").forEach((item) => {
     item.classList.toggle("active", item.dataset.nav === section);
   });
