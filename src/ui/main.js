@@ -65,7 +65,7 @@ function setBuilderChrome(active) {
 
 function syncStaticChrome() {
   const lang = document.documentElement.dataset.lang === "zh" ? "zh" : "en";
-  document.querySelectorAll("[data-lang]").forEach((button) => {
+  document.querySelectorAll("button[data-lang]").forEach((button) => {
     const active = button.dataset.lang === lang;
     button.classList.toggle("active", active);
     button.setAttribute("aria-pressed", String(active));
@@ -83,8 +83,8 @@ function syncStaticChrome() {
       health.textContent = t("common.connecting");
     }
   }
-  const langZh = document.querySelector('[data-lang="zh"]');
-  const langEn = document.querySelector('[data-lang="en"]');
+  const langZh = document.querySelector('button[data-lang="zh"]');
+  const langEn = document.querySelector('button[data-lang="en"]');
   langZh?.setAttribute("title", t("palette.languageZh"));
   langEn?.setAttribute("title", t("palette.languageEn"));
   const themeBtn = document.getElementById("theme-toggle");
@@ -212,7 +212,7 @@ async function route() {
 }
 
 function bindChrome() {
-  document.querySelectorAll("[data-lang]").forEach((button) => {
+  document.querySelectorAll("button[data-lang]").forEach((button) => {
     button.addEventListener("click", () => {
       const lang = button.dataset.lang === "zh" ? "zh" : "en";
       if (document.documentElement.dataset.lang === lang) {
