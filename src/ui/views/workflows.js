@@ -753,8 +753,13 @@ async function importWorkflowFile(file) {
         await importBundleFile(parsed);
         return;
       }
-      if (parsed && typeof parsed === "object" && Array.isArray(parsed.steps)) {
-        payload = parsed;
+      if (
+        parsed &&
+        typeof parsed === "object" &&
+        (Array.isArray(parsed.steps) ||
+          (typeof parsed.schema === "string" && parsed.schema.startsWith("workflow")))
+      ) {
+        payload = { ...parsed, filename: file.name };
       } else if (
         parsed &&
         typeof parsed === "object" &&
@@ -768,9 +773,27 @@ async function importWorkflowFile(file) {
     } else {
       payload = { filename: file.name, content };
     }
-    await api("/api/workflows/import", "POST", payload);
+    const res = await api("/api/workflows/import", "POST", payload);
     toast(t("workflows.importSuccess"));
     await renderWorkflows();
+    if (Array.isArray(res?.warnings) && res.warnings.length > 0) {
+      const items = res.warnings.map((w) => `<li style="margin:4px 0">${h(w)}</li>`).join("");
+      const action = await openDialog(
+        t("workflows.pipedreamImportedTitle", { name: res.name || "" }),
+        `<div class="hint" style="margin-bottom:10px">${h(t("workflows.pipedreamImportedHint"))}</div>
+         <ul style="margin:0;padding-left:18px;font-size:12.5px;line-height:1.5">${items}</ul>`,
+        [
+          { label: t("common.close"), value: "close" },
+          ...(res.name
+            ? [{ label: t("workflows.pipedreamOpenBuilder"), value: "open", variant: "primary" }]
+            : []),
+        ],
+        { wide: true, testid: "pipedream-import-warnings" }
+      );
+      if (action === "open" && res.name) {
+        location.hash = "#/workflows/" + encodeURIComponent(res.name);
+      }
+    }
   } catch (err) {
     toast(t("workflows.importFailed", { error: err.message }), "err");
   }

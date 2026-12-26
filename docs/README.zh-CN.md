@@ -1,6 +1,6 @@
 # flowkit
 
-[English](../README.md) | **简体中文**
+[English](../README.md) | **简体中文** | [从 Pipedream 迁移 →](migrating-from-pipedream.zh-CN.md)
 
 一个可自部署的 **Pipedream Workflows** 替代方案。只需单个 Bun 进程 + 单一 SQLite 数据库文件，即可在自己的服务器上运行 Pipedream 风格的自动化工作流——无需 Redis、PostgreSQL 或任何外部依赖服务。
 
@@ -290,6 +290,7 @@ flowkit replay <eventId|runId>       重放事件或运行
 flowkit export <workflow>            导出为 TypeScript 文件
 flowkit bundle export [out.json] [--workflows a,b] [--include-stores]
 flowkit bundle import <in.json> [--on-conflict skip|overwrite|error]
+flowkit import-pipedream <file.json|dir> [--url http://host]
 flowkit secrets [list|set|delete]    管理密钥
 flowkit backup [out.db]              生成 SQLite 热备份
 flowkit restore <in.db>              从备份恢复

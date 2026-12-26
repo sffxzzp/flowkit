@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import type { Event, Trigger, WorkflowStepDef } from "../../sdk/types.ts";
 import { exportBundle } from "../../runtime/bundle.ts";
+import { convertPipedreamWorkflow, isPipedreamWorkflow } from "../../runtime/pipedream-import.ts";
 import { pickWorkflowMeta } from "../../runtime/store/types.ts";
 import { forgetQueue, newEventId } from "../../runtime/dispatch.ts";
 import { importWorkflowModule, loadWorkflows } from "../../runtime/registry.ts";
@@ -167,6 +168,53 @@ export function registerWorkflowCrudRoutes(router: Router<RouteRequest>): void {
     const { store } = ctx.runtime;
     if (!body) {
       sendJson(res, 400, { error: "body is required" });
+      return;
+    }
+
+    // Auto-detect Pipedream exported workflow JSON (e.g. workflow.json/2026.01).
+    if (isPipedreamWorkflow(body)) {
+      try {
+        const existingNames = new Set<string>([
+          ...ctx.runtime.workflows.map((wf) => wf.name),
+          ...store.listWorkflows().map((meta) => meta.workflow),
+        ]);
+        const converted = convertPipedreamWorkflow(body as Record<string, unknown>, {
+          existingNames,
+          filename: typeof body.filename === "string" ? basename(body.filename) : undefined,
+        });
+        const wf = converted.workflow;
+        const triggers = validateTriggers(wf.triggers);
+        assertNoRouteConflicts(ctx.runtime, wf.name, triggers);
+        const steps = toSeedStepInputs(wf.steps);
+        store.transaction(() => {
+          store.upsertWorkflowMeta({
+            workflow: wf.name,
+            ...pickWorkflowMeta({
+              displayName: wf.displayName,
+              category: wf.category,
+              description: wf.description,
+              triggers,
+              timeoutMs: wf.timeoutMs,
+              retries: wf.retries,
+              syncResponse: wf.syncResponse,
+              muteAlerts: wf.muteAlerts,
+              source: null,
+            }),
+            enabled: wf.enabled,
+          });
+          store.replaceWorkflowSteps(wf.name, steps);
+          store.markWorkflowSeeded(wf.name, false);
+        });
+        await ctx.reload();
+        sendJson(res, 200, {
+          ok: true,
+          name: wf.name,
+          importedFrom: "pipedream",
+          warnings: converted.warnings,
+        });
+      } catch (err) {
+        sendJson(res, 400, { error: `pipedream import failed: ${errorMessage(err)}` });
+      }
       return;
     }
 

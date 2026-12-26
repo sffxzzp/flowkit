@@ -1,6 +1,6 @@
 # flowkit
 
-**English** | [简体中文](docs/README.zh-CN.md)
+**English** | [简体中文](docs/README.zh-CN.md) | [Migrating from Pipedream →](docs/migrating-from-pipedream.md)
 
 A self-hosted alternative to **Pipedream Workflows**. Run Pipedream-style automation pipelines on your own infrastructure with a single Bun process and a single SQLite database — no Redis, Postgres, or external services required.
 
@@ -290,6 +290,7 @@ flowkit replay <eventId|runId>       Replay an event or run
 flowkit export <workflow>            Export workflow as TypeScript
 flowkit bundle export [out.json] [--workflows a,b] [--include-stores]
 flowkit bundle import <in.json> [--on-conflict skip|overwrite|error]
+flowkit import-pipedream <file.json|dir> [--url http://host]
 flowkit secrets [list|set|delete]    Manage secrets
 flowkit backup [out.db]              Create SQLite hot backup
 flowkit restore <in.db>              Restore from backup

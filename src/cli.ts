@@ -2,12 +2,14 @@ import {
   copyFileSync,
   existsSync,
   mkdirSync,
+  readdirSync,
   readFileSync,
   renameSync,
   rmSync,
+  statSync,
   writeFileSync,
 } from "node:fs";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { Database } from "bun:sqlite";
 import type { Event, Workflow } from "./sdk/types.ts";
 import {
@@ -23,6 +25,7 @@ import { exportBundle } from "./runtime/bundle.ts";
 import { createEmitter } from "./runtime/emit.ts";
 import { startMaintenance } from "./runtime/maintenance.ts";
 import { dataDir, workflowsDir } from "./runtime/paths.ts";
+import { convertPipedreamWorkflow, isPipedreamWorkflow } from "./runtime/pipedream-import.ts";
 import { recoverUnfinishedRuns } from "./runtime/recovery.ts";
 import { type RunResult } from "./runtime/runner.ts";
 import {
@@ -32,7 +35,8 @@ import {
   type Runtime,
 } from "./runtime/runtime.ts";
 import { cronNextRuns, startScheduler, type SchedulerHandle } from "./runtime/scheduler.ts";
-import { readSteps, workflowSourceFor } from "./runtime/steps.ts";
+import { readSteps, toSeedStepInputs, workflowSourceFor } from "./runtime/steps.ts";
+import { pickWorkflowMeta } from "./runtime/store/types.ts";
 import { createSnapshot, rollbackWorkflow } from "./runtime/versions.ts";
 import { webhookPath } from "./runtime/webhooks.ts";
 import { startApp } from "./server/app.ts";
@@ -1010,6 +1014,119 @@ async function commandMcp(args: string[]): Promise<void> {
   }
 }
 
+async function commandImportPipedream(args: string[]): Promise<void> {
+  const target = stripFlags(args, ["--url"])[0];
+  if (!target) {
+    throw new Error("usage: flowkit import-pipedream <workflow.json|export-dir> [--url http://host:3000]");
+  }
+  if (!existsSync(target)) throw new Error(`path not found: ${target}`);
+
+  const files: string[] = [];
+  const collect = (path: string): void => {
+    const stat = statSync(path);
+    if (stat.isDirectory()) {
+      for (const entry of readdirSync(path).sort()) {
+        collect(join(path, entry));
+      }
+    } else if (path.toLowerCase().endsWith(".json") && basename(path).toLowerCase() !== "manifest.json") {
+      files.push(path);
+    }
+  };
+  collect(target);
+  if (files.length === 0) throw new Error(`no Pipedream workflow .json files found in ${target}`);
+
+  const remote = flagValue(args, "--url") ?? process.env.FLOWKIT_URL?.trim();
+  let imported = 0;
+  let skipped = 0;
+
+  if (remote) {
+    const token = process.env.FLOWKIT_TOKEN?.trim();
+    for (const file of files) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(readFileSync(file, "utf8"));
+      } catch {
+        skipped += 1;
+        continue;
+      }
+      if (!isPipedreamWorkflow(parsed)) {
+        skipped += 1;
+        continue;
+      }
+      const res = await fetch(`${remote.replace(/\/+$/, "")}/api/workflows/import`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          ...(token ? { authorization: `Bearer ${token}` } : {}),
+        },
+        body: JSON.stringify({ ...(parsed as Record<string, unknown>), filename: basename(file) }),
+      });
+      const data = (await res.json()) as { name?: string; warnings?: string[]; error?: string };
+      if (!res.ok) {
+        throw new Error(`import ${file} failed (${res.status}): ${data.error ?? "unknown error"}`);
+      }
+      imported += 1;
+      console.log(`✓ imported ${data.name} (from ${basename(file)})`);
+      for (const w of data.warnings ?? []) console.log(`  ⚠ ${w}`);
+    }
+    console.log(`done: ${imported} imported, ${skipped} skipped`);
+    return;
+  }
+
+  const runtime = await openLoadedRuntime();
+  try {
+    const { store } = runtime;
+    const existingNames = new Set<string>([
+      ...runtime.workflows.map((wf) => wf.name),
+      ...store.listWorkflows().map((meta) => meta.workflow),
+    ]);
+    for (const file of files) {
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(readFileSync(file, "utf8"));
+      } catch {
+        skipped += 1;
+        continue;
+      }
+      if (!isPipedreamWorkflow(parsed)) {
+        skipped += 1;
+        continue;
+      }
+      const converted = convertPipedreamWorkflow(parsed as Record<string, unknown>, {
+        existingNames,
+        filename: basename(file),
+      });
+      const wf = converted.workflow;
+      existingNames.add(wf.name);
+      store.transaction(() => {
+        store.upsertWorkflowMeta({
+          workflow: wf.name,
+          ...pickWorkflowMeta({
+            displayName: wf.displayName,
+            category: wf.category,
+            description: wf.description,
+            triggers: wf.triggers,
+            timeoutMs: wf.timeoutMs,
+            retries: wf.retries,
+            syncResponse: wf.syncResponse,
+            muteAlerts: wf.muteAlerts,
+            source: null,
+          }),
+          enabled: wf.enabled,
+        });
+        store.replaceWorkflowSteps(wf.name, toSeedStepInputs(wf.steps));
+        store.markWorkflowSeeded(wf.name, false);
+      });
+      imported += 1;
+      console.log(`✓ imported ${wf.name} (from ${basename(file)})`);
+      for (const w of converted.warnings) console.log(`  ⚠ ${w}`);
+    }
+    console.log(`done: ${imported} imported, ${skipped} skipped`);
+  } finally {
+    runtime.store.close();
+  }
+}
+
 function usage(): void {
   console.log(`flowkit — self-hosted automation runtime
 
@@ -1030,6 +1147,7 @@ usage:
   flowkit export <workflow> [--out file.ts]
   flowkit bundle export [out.json] [--workflows a,b] [--include-stores]
   flowkit bundle import <in.json> [--on-conflict skip|overwrite|error]
+  flowkit import-pipedream <file.json|dir> [--url http://host:3000]
   flowkit secrets [list|set KEY VALUE|delete KEY]
   flowkit backup [out.db]
   flowkit restore <in.db>
@@ -1105,6 +1223,9 @@ async function main(): Promise<void> {
         return;
       case "bundle":
         await commandBundle(rest);
+        return;
+      case "import-pipedream":
+        await commandImportPipedream(rest);
         return;
       case "secrets":
         await commandSecrets(rest);
