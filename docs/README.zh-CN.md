@@ -66,6 +66,33 @@ bun run dev
 
 ---
 
+## 生产部署与安全建议
+
+由于 flowkit 本身可执行任意代码步骤且支持完整 SQLite 热备份（`GET /api/backup`），请将 Web UI 与 `/api/*` 视为**高权限管理面**。切勿将 `3000` 端口直接暴露到公网：保持 Docker 仅绑定 `127.0.0.1:3000:3000`（或置于内部 Docker 网络、不映射宿主机端口），并始终配置高强度随机 `FLOWKIT_TOKEN` 作为纵深防御。
+
+按是否需要接收公网 Webhook 选择部署方案：
+
+1. **Tailscale（零公网攻击面，最推荐用于定时 / 轮询 / 内网任务）**
+   容器只监听 `127.0.0.1:3000` 且 VPS 不开任何入站端口，仅对自己的 Tailnet 设备提供 HTTPS：
+   ```bash
+   tailscale serve https / http://127.0.0.1:3000
+   ```
+   公网完全不可见管理界面，手机/电脑安装 Tailscale 即可直接访问 Dashboard、CLI 与 MCP。
+
+2. **Cloudflare Tunnel + Cloudflare Access（兼顾公网 Webhook 与零信任管理面）**
+   用 `cloudflared` 转发到 `http://127.0.0.1:3000`（若 `cloudflared` 在同一 Docker Compose 网络中，可直接去掉 `ports:` 并指向 `http://flowkit:3000`），并开启 `FLOWKIT_TRUST_PROXY=1`。在 Cloudflare Zero Trust → **Access** 中按路径分层：
+   - `flowkit.example.com/*` — 开启 Access 登录策略（邮箱 OTP / GitHub / Google + 仅允许个人邮箱），未认证请求在边缘直接拦截，根本无法触达 `/login` 与 `/api/backup`。
+   - `flowkit.example.com/hooks/*` — 单独添加 **Bypass** 规则放行第三方回调，并在 flowkit 对应 Webhook 触发器上启用 HMAC `secret` 验签。
+   - 如需从公网使用远端 CLI / MCP，可配置 Access Service Token，或改走 Tailscale / SSH 隧道。
+
+3. **Caddy / Nginx 路径隔离 + SSH 隧道（纯自托管、零第三方依赖）**
+   在反代中**仅暴露 `/hooks/*`** 到公网，对 `/` 与 `/api/*` 直接返回 `403`（或为其配置 mTLS 客户端证书 / Authelia、Authentik `forward_auth`）；需要管理时用 SSH 端口转发临时打开本机管理页：
+   ```bash
+   ssh -N -L 3000:127.0.0.1:3000 user@your-vps
+   ```
+
+---
+
 ## Web 界面概览
 
 | 页面 | 主要能力 |

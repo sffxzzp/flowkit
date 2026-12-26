@@ -66,6 +66,33 @@ Open <http://127.0.0.1:3000/>. The default home (`#/`) is the **Dashboard**; the
 
 ---
 
+## Production Deployment
+
+Because flowkit executes code steps and supports full SQLite backups (`GET /api/backup`), treat the Web UI and `/api/*` as a **privileged management plane**. Never expose port `3000` directly to the public internet: keep Docker bound to `127.0.0.1:3000:3000` (or internal Compose networking with no published ports) and always set a strong `FLOWKIT_TOKEN` as defense in depth.
+
+Choose the topology that fits your workflows:
+
+1. **Tailscale (zero public attack surface — best for cron / poll / internal jobs)**
+   Run flowkit on `127.0.0.1:3000` with no inbound firewall ports open, then expose HTTPS only to your Tailnet:
+   ```bash
+   tailscale serve https / http://127.0.0.1:3000
+   ```
+   The admin UI, CLI, and MCP work seamlessly from your devices without ever touching the public internet.
+
+2. **Cloudflare Tunnel + Cloudflare Access (zero-trust admin + public webhooks)**
+   Connect `cloudflared` to `http://127.0.0.1:3000` (or `http://flowkit:3000` inside the same Docker Compose network, with `ports:` removed) and set `FLOWKIT_TRUST_PROXY=1`. In Cloudflare Zero Trust → **Access**, split by path:
+   - `flowkit.example.com/*` — require Access login (Email OTP / GitHub / Google + email allowlist) so unauthenticated traffic is blocked at the edge before reaching `/login` or `/api/backup`.
+   - `flowkit.example.com/hooks/*` — add a **Bypass** policy for external webhook callers, and set an HMAC `secret` on each public webhook trigger.
+   - For remote CLI / MCP access over the public hostname, add an Access Service Token (or connect over Tailscale / SSH tunnel).
+
+3. **Caddy / Nginx path isolation + SSH tunnel (100% self-hosted, no third-party SaaS)**
+   Reverse-proxy **only** `/hooks/*` on your public domain and return `403` for everything else (or protect `/` and `/api/*` with mTLS client certificates or Authelia/Authentik `forward_auth`). Open the UI on demand via SSH port forwarding:
+   ```bash
+   ssh -N -L 3000:127.0.0.1:3000 user@your-vps
+   ```
+
+---
+
 ## Web UI Overview
 
 | View | Highlights |
