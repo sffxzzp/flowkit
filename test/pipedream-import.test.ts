@@ -2,11 +2,32 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn } from "node:child_process";
 import { test } from "bun:test";
 import { convertPipedreamWorkflow, isPipedreamWorkflow } from "../src/runtime/pipedream-import.ts";
 import { loadRuntimeWorkflows, openRuntime } from "../src/runtime/runtime.ts";
 import { startApp } from "../src/server/app.ts";
+
+function runCliAsync(args: string[]): Promise<{ status: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(process.execPath, ["src/cli.ts", ...args], {
+      cwd: process.cwd(),
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.setEncoding("utf8");
+    child.stderr.setEncoding("utf8");
+    child.stdout.on("data", (chunk: string) => {
+      stdout += chunk;
+    });
+    child.stderr.on("data", (chunk: string) => {
+      stderr += chunk;
+    });
+    child.on("error", reject);
+    child.on("close", (status) => resolve({ status, stdout, stderr }));
+  });
+}
 
 test("isPipedreamWorkflow distinguishes Pipedream exports from native flowkit JSON and bundles", () => {
   assert.equal(
@@ -225,7 +246,10 @@ test("POST /api/workflows/import auto-imports Pipedream JSON and CLI import-pipe
   });
 
   try {
-    await new Promise((r) => setTimeout(r, 80));
+    const deadline = Date.now() + 2000;
+    while (app.port === 0 && Date.now() < deadline) {
+      await new Promise((r) => setTimeout(r, 10));
+    }
     const base = `http://127.0.0.1:${app.port}`;
     const pdJson = {
       schema: "workflow.json/2026.01",
@@ -273,10 +297,7 @@ test("POST /api/workflows/import auto-imports Pipedream JSON and CLI import-pipe
       })
     );
 
-    const cli = spawnSync("bun", ["src/cli.ts", "import-pipedream", exportDir, "--url", base], {
-      cwd: process.cwd(),
-      encoding: "utf8",
-    });
+    const cli = await runCliAsync(["import-pipedream", exportDir, "--url", base]);
     assert.equal(cli.status, 0, cli.stderr || cli.stdout);
     assert.match(cli.stdout, /imported second-pd-flow/);
 
